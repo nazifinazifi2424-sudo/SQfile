@@ -258,6 +258,57 @@ ON customers(last_interaction_at)
 """)
 
 
+# ================= APIs TABLE =================
+
+chat_cur.execute("""
+CREATE TABLE IF NOT EXISTS apis (
+    id BIGSERIAL PRIMARY KEY,
+
+    api_name TEXT,
+    api_key TEXT NOT NULL UNIQUE,
+
+    status VARCHAR(10) NOT NULL DEFAULT 'ON'
+        CHECK (status IN ('ON', 'OFF')),
+
+    disabled_at TIMESTAMPTZ,
+    disabled_reason TEXT,
+
+    last_used_at TIMESTAMPTZ,
+    last_error TEXT,
+
+    created_at TIMESTAMPTZ DEFAULT NOW(),
+    updated_at TIMESTAMPTZ DEFAULT NOW()
+)
+""")
+
+chat_cur.execute("""
+CREATE INDEX IF NOT EXISTS idx_apis_status
+ON apis (status, id)
+""")
+
+chat_cur.execute("""
+CREATE INDEX IF NOT EXISTS idx_apis_disabled_at
+ON apis (disabled_at)
+WHERE status = 'OFF'
+""")
+
+# ================= BOX OFFICE MOVIES TABLE =================
+
+chat_cur.execute("""
+CREATE TABLE IF NOT EXISTS box_office_movies (
+    id BIGSERIAL PRIMARY KEY,
+    movie_name_year TEXT NOT NULL,
+    added_by BIGINT,
+    created_at TIMESTAMPTZ DEFAULT NOW()
+)
+""")
+
+chat_cur.execute("""
+CREATE UNIQUE INDEX IF NOT EXISTS
+idx_box_office_movies_name_year
+ON box_office_movies (LOWER(TRIM(movie_name_year)))
+""")
+
 # ================= SAVE ALL CHAT TABLES =================
 
 chat_conn.commit()
@@ -272,6 +323,8 @@ print("✅ ALL CHAT DATABASE TABLES CREATED SUCCESSFULLY")
 # ============================================================
 # BOT 2 — MOVIE IDENTIFICATION ONLY
 # ============================================================
+
+G_BOT = -1005674598680
 
 CLIP_CHANNEL_VIDEO = -1004449824546  # Original video group; configured directly in code
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
@@ -318,1508 +371,6 @@ def send_debug(message):
 
 
 bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML", threaded=True)
-
-
-
-
-
-# ============================================================
-# INDEPENDENT GEMINI PHOTO MOVIE TEST
-# ALL ORIGINAL MODELS + GOOGLE SEARCH
-#
-# ALL MODELS:
-#   IMAGE + GOOGLE SEARCH ON
-#
-# PRIVATE USERS
-# TELEGRAM DEBUG TO ORIGINAL USER
-# USES EXISTING GEMINI_API_KEY
-# USES EXISTING GEMINI_MODELS
-# DOES NOT TOUCH BOT2 WORKERS / TASKS / DATABASE
-# ============================================================
-
-import uuid
-import threading
-import requests
-import base64
-import time
-import json
-import logging
-
-from telebot import types
-
-
-# ============================================================
-# 1. CONFIGURATION
-# ============================================================
-
-MOVIE_TEST_MAX_PHOTOS = 10
-MOVIE_TEST_ALBUM_WAIT = 3.0
-
-MOVIE_TEST_CONNECT_TIMEOUT = 20
-MOVIE_TEST_READ_TIMEOUT = 100
-
-MOVIE_TEST_TIMEOUT = (
-    MOVIE_TEST_CONNECT_TIMEOUT,
-    MOVIE_TEST_READ_TIMEOUT
-)
-
-MOVIE_TEST_MAX_OUTPUT_TOKENS = 1500
-
-MOVIE_TEST_SESSIONS = {}
-MOVIE_TEST_LOCK = threading.RLock()
-
-
-# ============================================================
-# 2. SAFE HELPERS
-# ============================================================
-
-def movie_test_session_key(message):
-
-    return (
-        message.chat.id,
-        message.from_user.id
-    )
-
-
-def movie_test_log(event, **fields):
-
-    try:
-
-        details = " | ".join(
-            f"{key}={str(value)[:500]}"
-            for key, value in fields.items()
-        )
-
-        logger.info(
-            "MOVIE_TEST | %s | %s",
-            event,
-            details
-        )
-
-    except Exception:
-
-        logging.exception(
-            "MOVIE TEST LOGGER FAILURE"
-        )
-
-
-# ============================================================
-# 3. TELEGRAM MESSAGE DELIVERY
-# ============================================================
-
-def movie_test_debug(
-    chat_id,
-    text,
-    message_id=None
-):
-
-    text = str(text or "")[:3900]
-
-    try:
-
-        if message_id:
-
-            try:
-
-                bot.edit_message_text(
-                    text,
-                    chat_id,
-                    message_id
-                )
-
-                return message_id
-
-            except Exception:
-
-                logging.exception(
-                    "MOVIE TEST EDIT MESSAGE FAILED"
-                )
-
-        sent = bot.send_message(
-            chat_id,
-            text
-        )
-
-        return sent.message_id
-
-    except Exception:
-
-        logging.exception(
-            "MOVIE TEST DEBUG DELIVERY FAILED"
-        )
-
-        return message_id
-
-
-def movie_test_send_long(
-    chat_id,
-    text
-):
-
-    text = str(text or "")
-
-    if not text:
-        text = "(Babu sakamako)"
-
-    chunks = [
-        text[index:index + 3500]
-        for index in range(0, len(text), 3500)
-    ]
-
-    for chunk in chunks:
-
-        try:
-
-            bot.send_message(
-                chat_id,
-                chunk
-            )
-
-        except Exception:
-
-            logging.exception(
-                "MOVIE TEST LONG MESSAGE FAILED"
-            )
-
-            break
-
-
-# ============================================================
-# 4. RECEIVE PHOTOS
-# ============================================================
-
-@bot.message_handler(
-    content_types=["photo"],
-    func=lambda m: (
-        m.chat is not None
-        and m.chat.type == "private"
-        and m.from_user is not None
-    )
-)
-def movie_test_receive_photo(message):
-
-    try:
-
-        key = movie_test_session_key(message)
-
-        with MOVIE_TEST_LOCK:
-
-            session = MOVIE_TEST_SESSIONS.get(key)
-
-            if session is None:
-
-                session = {
-                    "photos": [],
-                    "timer": None,
-                    "token": uuid.uuid4().hex[:12],
-                    "prompt_sent": False,
-                    "processing": False
-                }
-
-                MOVIE_TEST_SESSIONS[key] = session
-
-            if session["processing"]:
-
-                bot.reply_to(
-                    message,
-                    "Ana gwajin hotunanka yanzu. Jira a kammala."
-                )
-
-                return
-
-            if session["prompt_sent"]:
-
-                old_timer = session.get("timer")
-
-                if old_timer:
-                    old_timer.cancel()
-
-                session["photos"] = []
-                session["prompt_sent"] = False
-                session["token"] = uuid.uuid4().hex[:12]
-
-            if len(session["photos"]) >= MOVIE_TEST_MAX_PHOTOS:
-
-                bot.reply_to(
-                    message,
-                    f"Iyakar gwajin ita ce hotuna {MOVIE_TEST_MAX_PHOTOS}."
-                )
-
-                return
-
-            session["photos"].append(
-                message.photo[-1].file_id
-            )
-
-            old_timer = session.get("timer")
-
-            if old_timer:
-                old_timer.cancel()
-
-            token = session["token"]
-
-            timer = threading.Timer(
-                MOVIE_TEST_ALBUM_WAIT,
-                movie_test_ask_confirmation,
-                args=(key, token)
-            )
-
-            timer.daemon = True
-
-            session["timer"] = timer
-            timer.start()
-
-            photo_count = len(session["photos"])
-
-        movie_test_log(
-            "PHOTO_RECEIVED",
-            user=message.from_user.id,
-            count=photo_count
-        )
-
-    except Exception as error:
-
-        logging.exception(
-            "MOVIE TEST PHOTO RECEIVE ERROR"
-        )
-
-        try:
-
-            bot.reply_to(
-                message,
-                "An samu kuskure wajen karbar hoton:\n"
-                + str(error)[:500]
-            )
-
-        except Exception:
-
-            logging.exception(
-                "MOVIE TEST PHOTO ERROR DELIVERY FAILED"
-            )
-
-
-# ============================================================
-# 5. ASK YES / NO
-# ============================================================
-
-def movie_test_ask_confirmation(
-    key,
-    token
-):
-
-    try:
-
-        with MOVIE_TEST_LOCK:
-
-            session = MOVIE_TEST_SESSIONS.get(key)
-
-            if not session:
-                return
-
-            if session["token"] != token:
-                return
-
-            if not session["photos"]:
-                return
-
-            if session["prompt_sent"]:
-                return
-
-            session["prompt_sent"] = True
-
-            photo_count = len(session["photos"])
-
-        markup = types.InlineKeyboardMarkup(
-            row_width=2
-        )
-
-        markup.add(
-
-            types.InlineKeyboardButton(
-                "YES",
-                callback_data=f"mvtest:yes:{token}"
-            ),
-
-            types.InlineKeyboardButton(
-                "NO",
-                callback_data=f"mvtest:no:{token}"
-            )
-
-        )
-
-        bot.send_message(
-            key[0],
-            (
-                "GANO SUNAN FIM\n"
-                "━━━━━━━━━━━━━━━━━━━━\n"
-                f"Na karbi hotuna: {photo_count}\n\n"
-                "Kana son in gwada gano sunan fim din "
-                "da wadannan hotuna?"
-            ),
-            reply_markup=markup
-        )
-
-        movie_test_log(
-            "CONFIRMATION_SENT",
-            user=key[1],
-            photos=photo_count
-        )
-
-    except Exception:
-
-        logging.exception(
-            "MOVIE TEST CONFIRMATION ERROR"
-        )
-
-        movie_test_debug(
-            key[0],
-            "An kasa nuna tambayar tabbatarwa."
-        )
-
-
-# ============================================================
-# 6. DOWNLOAD PHOTOS ONCE
-# ============================================================
-
-def movie_test_download_photos(
-    photo_ids,
-    user_chat_id,
-    progress_id
-):
-
-    downloaded = []
-
-    movie_test_debug(
-        user_chat_id,
-        (
-            "MATAKI 1/4 — SAUKAR DA HOTUNA\n"
-            "━━━━━━━━━━━━━━━━━━━━\n"
-            f"Hotuna: {len(photo_ids)}\n"
-            "Ana sauke hotuna daga Telegram..."
-        ),
-        progress_id
-    )
-
-    for index, photo_id in enumerate(
-        photo_ids,
-        start=1
-    ):
-
-        try:
-
-            file_info = bot.get_file(photo_id)
-
-            image_bytes = bot.download_file(
-                file_info.file_path
-            )
-
-            if not image_bytes:
-
-                raise RuntimeError(
-                    "Telegram ya dawo da empty image."
-                )
-
-            downloaded.append(image_bytes)
-
-            movie_test_log(
-                "PHOTO_DOWNLOADED",
-                index=index,
-                total=len(photo_ids),
-                bytes=len(image_bytes)
-            )
-
-        except Exception as error:
-
-            logging.exception(
-                "MOVIE TEST PHOTO DOWNLOAD FAILED"
-            )
-
-            raise RuntimeError(
-                f"PHOTO DOWNLOAD FAILED {index}/{len(photo_ids)}: "
-                f"{str(error)[:700]}"
-            )
-
-    return downloaded
-
-
-# ============================================================
-# 7. BUILD REQUEST — GOOGLE SEARCH ALWAYS ON
-# ============================================================
-
-def movie_test_build_request(
-    image_bytes_list
-):
-
-    parts = []
-
-    # Add all supplied images.
-    for image_bytes in image_bytes_list:
-
-        parts.append({
-
-            "inline_data": {
-
-                "mime_type": "image/jpeg",
-
-                "data": base64.b64encode(
-                    image_bytes
-                ).decode("ascii")
-
-            }
-
-        })
-
-    # Identification instructions.
-    parts.append({
-
-        "text": """
-You are an expert movie identification researcher.
-
-Your task is to identify the EXACT movie shown in ALL
-the supplied images.
-
-GOOGLE SEARCH IS ENABLED.
-Use Google Search to investigate visual clues and verify
-the possible movie title.
-
-IMPORTANT RULES:
-
-1. Study ALL supplied images together.
-
-2. Identify actors, faces, costumes, locations,
-   weapons, buildings, and distinctive scenes.
-
-3. Do not identify a movie only because its historical
-   setting resembles another movie.
-
-4. Compare visual clues from different images.
-
-5. Use Google Search to verify actors, scenes,
-   movie posters, film stills, and other clues.
-
-6. Search for combinations of actors and visual details
-   when the exact movie is not immediately clear.
-
-7. Do not invent search results or claim that a source
-   confirms something when it does not.
-
-8. Do not invent movie titles, actors, or release years.
-
-9. If several movies are possible, compare them and
-   explain which one best matches the images.
-
-10. If the evidence is insufficient, clearly say so.
-    Do not pretend to be certain.
-
-11. Give the most likely exact movie title,
-    release year, and main actors when supported.
-
-12. Explain the strongest visual evidence.
-
-13. Separate verified information from your own inference.
-
-Return your answer in a clear format:
-
-MOVIE TITLE:
-RELEASE YEAR:
-MAIN ACTORS:
-VISUAL EVIDENCE:
-SEARCH VERIFICATION:
-CONFIDENCE:
-
-This is a movie identification task.
-Do not merely describe the images.
-"""
-    })
-
-    request_body = {
-
-        "contents": [
-
-            {
-
-                "role": "user",
-
-                "parts": parts
-
-            }
-
-        ],
-
-        "tools": [
-
-            {
-
-                "google_search": {}
-
-            }
-
-        ],
-
-        "generationConfig": {
-
-            "temperature": 0.2,
-
-            "maxOutputTokens": MOVIE_TEST_MAX_OUTPUT_TOKENS
-
-        }
-
-    }
-
-    return request_body
-
-
-# ============================================================
-# 8. EXTRACT RESPONSE
-# ============================================================
-
-def movie_test_extract_response(data):
-
-    candidates = data.get("candidates") or []
-
-    if not candidates:
-
-        prompt_feedback = (
-            data.get("promptFeedback") or {}
-        )
-
-        return "", {
-
-            "finish_reason": "NO_CANDIDATES",
-
-            "block_reason": prompt_feedback.get(
-                "blockReason",
-                "UNKNOWN"
-            ),
-
-            "grounding": {}
-
-        }
-
-    candidate = candidates[0]
-
-    content = candidate.get("content") or {}
-
-    response_parts = content.get("parts") or []
-
-    answer_parts = []
-
-    for part in response_parts:
-
-        text = part.get("text")
-
-        if text:
-            answer_parts.append(str(text))
-
-    answer = "\n".join(answer_parts).strip()
-
-    grounding = (
-        candidate.get("groundingMetadata")
-        or candidate.get("grounding_metadata")
-        or {}
-    )
-
-    finish_reason = (
-        candidate.get("finishReason")
-        or candidate.get("finish_reason")
-        or "UNKNOWN"
-    )
-
-    metadata = {
-
-        "finish_reason": str(finish_reason),
-
-        "block_reason": "",
-
-        "search_queries": (
-            grounding.get("webSearchQueries")
-            or grounding.get("web_search_queries")
-            or []
-        ),
-
-        "sources": (
-            grounding.get("groundingChunks")
-            or grounding.get("grounding_chunks")
-            or []
-        ),
-
-        "grounding_present": bool(grounding)
-
-    }
-
-    return answer, metadata
-
-
-# ============================================================
-# 9. FORMAT GOOGLE SEARCH DETAILS
-# ============================================================
-
-def movie_test_format_grounding(metadata):
-
-    lines = []
-
-    queries = metadata.get(
-        "search_queries"
-    ) or []
-
-    sources = metadata.get(
-        "sources"
-    ) or []
-
-    if queries:
-
-        lines.append(
-            "GOOGLE SEARCH QUERIES:"
-        )
-
-        for query in queries[:8]:
-
-            lines.append(
-                "- " + str(query)[:250]
-            )
-
-    if sources:
-
-        lines.append(
-            "\nGOOGLE SEARCH SOURCES:"
-        )
-
-        for source in sources[:8]:
-
-            web_data = (
-                source.get("web")
-                or source.get("webSearchResult")
-                or {}
-            )
-
-            title = web_data.get(
-                "title",
-                "Source"
-            )
-
-            uri = web_data.get(
-                "uri",
-                ""
-            )
-
-            if uri:
-
-                lines.append(
-                    f"- {title}\n{uri}"
-                )
-
-    if not lines:
-
-        lines.append(
-            "Ba a dawo da Google Search grounding metadata ba."
-        )
-
-    return "\n".join(lines)
-
-
-# ============================================================
-# 10. TEST ONE MODEL — SEARCH ON
-# ============================================================
-
-def movie_test_one_model(
-    model_name,
-    request_body,
-    user_chat_id,
-    index,
-    total
-):
-
-    started = time.time()
-
-    result = {
-
-        "model": model_name,
-
-        "status": "ERROR",
-
-        "http_status": None,
-
-        "answer": "",
-
-        "error": "",
-
-        "seconds": 0,
-
-        "finish_reason": "",
-
-        "grounding": {}
-
-    }
-
-    url = (
-        "https://generativelanguage.googleapis.com/"
-        "v1beta/models/"
-        + model_name
-        + ":generateContent"
-    )
-
-    movie_test_debug(
-        user_chat_id,
-        (
-            "GEMINI IMAGE + GOOGLE SEARCH\n"
-            "━━━━━━━━━━━━━━━━━━━━\n"
-            f"Model: {model_name}\n"
-            f"Gwaji: {index}/{total}\n"
-            "Images: ON\n"
-            "Google Search: ON\n"
-            "Ana jiran amsar model..."
-        )
-    )
-
-    try:
-
-        response = requests.post(
-
-            url,
-
-            headers={
-
-                "Content-Type": "application/json",
-
-                "x-goog-api-key": GEMINI_API_KEY
-
-            },
-
-            json=request_body,
-
-            timeout=MOVIE_TEST_TIMEOUT
-
-        )
-
-        elapsed = time.time() - started
-
-        result["seconds"] = elapsed
-
-        result["http_status"] = response.status_code
-
-        movie_test_log(
-            "MODEL_HTTP_RESPONSE",
-            model=model_name,
-            status=response.status_code,
-            seconds=round(elapsed, 2)
-        )
-
-        # ----------------------------------------------------
-        # HTTP ERROR
-        # ----------------------------------------------------
-
-        if response.status_code != 200:
-
-            try:
-
-                error_data = response.json().get(
-                    "error",
-                    {}
-                )
-
-                error_message = error_data.get(
-                    "message",
-                    response.text[:2000]
-                )
-
-                error_code = error_data.get(
-                    "code",
-                    response.status_code
-                )
-
-                error_status = error_data.get(
-                    "status",
-                    "UNKNOWN"
-                )
-
-                full_error = (
-
-                    f"HTTP: {response.status_code}\n"
-
-                    f"CODE: {error_code}\n"
-
-                    f"STATUS: {error_status}\n"
-
-                    f"MESSAGE: {error_message}"
-
-                )
-
-            except Exception:
-
-                full_error = (
-                    f"HTTP: {response.status_code}\n"
-                    f"BODY: {response.text[:2000]}"
-                )
-
-            result["status"] = "HTTP_ERROR"
-
-            result["error"] = full_error
-
-            movie_test_send_long(
-                user_chat_id,
-                (
-                    "GEMINI MODEL ERROR\n"
-                    "━━━━━━━━━━━━━━━━━━━━\n"
-                    f"Model: {model_name}\n"
-                    f"Gwaji: {index}/{total}\n"
-                    f"Images: ON\n"
-                    f"Google Search: ON\n"
-                    f"Lokaci: {elapsed:.1f}s\n\n"
-                    f"{full_error}\n\n"
-                    "Ana ci gaba da model na gaba."
-                )
-            )
-
-            return result
-
-        # ----------------------------------------------------
-        # PARSE RESPONSE JSON
-        # ----------------------------------------------------
-
-        try:
-
-            data = response.json()
-
-        except Exception as error:
-
-            result["status"] = "INVALID_JSON"
-
-            result["error"] = str(error)
-
-            movie_test_send_long(
-                user_chat_id,
-                (
-                    "INVALID GEMINI JSON\n"
-                    f"Model: {model_name}\n"
-                    f"Error: {str(error)[:1000]}\n"
-                    "Ana ci gaba da model na gaba."
-                )
-            )
-
-            return result
-
-        answer, metadata = movie_test_extract_response(
-            data
-        )
-
-        result["answer"] = answer
-
-        result["finish_reason"] = metadata.get(
-            "finish_reason",
-            "UNKNOWN"
-        )
-
-        result["grounding"] = metadata
-
-        if not answer:
-
-            result["status"] = "EMPTY_RESPONSE"
-
-            result["error"] = (
-                "No text returned. "
-                f"Finish reason: {result['finish_reason']}. "
-                f"Block reason: {metadata.get('block_reason')}"
-            )
-
-            movie_test_send_long(
-                user_chat_id,
-                (
-                    "EMPTY GEMINI RESPONSE\n"
-                    "━━━━━━━━━━━━━━━━━━━━\n"
-                    f"Model: {model_name}\n"
-                    f"Finish reason: {result['finish_reason']}\n"
-                    f"Block reason: {metadata.get('block_reason')}\n"
-                    "Ana ci gaba da model na gaba."
-                )
-            )
-
-            return result
-
-        # ----------------------------------------------------
-        # FINISH REASON
-        # ----------------------------------------------------
-
-        finish_reason = result["finish_reason"].upper()
-
-        if finish_reason == "MAX_TOKENS":
-
-            result["status"] = "INCOMPLETE_MAX_TOKENS"
-
-        elif finish_reason in (
-
-            "SAFETY",
-            "RECITATION",
-            "BLOCKLIST",
-            "PROHIBITED_CONTENT"
-
-        ):
-
-            result["status"] = "BLOCKED_OR_RESTRICTED"
-
-        else:
-
-            result["status"] = "SUCCESS"
-
-        movie_test_log(
-            "MODEL_RESULT",
-            model=model_name,
-            result=result["status"],
-            finish_reason=finish_reason,
-            answer_chars=len(answer),
-            seconds=round(elapsed, 2),
-            grounding=metadata.get("grounding_present")
-        )
-
-        grounding_text = movie_test_format_grounding(
-            metadata
-        )
-
-        movie_test_send_long(
-            user_chat_id,
-            (
-                "MODEL RESULT\n"
-                "━━━━━━━━━━━━━━━━━━━━\n"
-                f"Model: {model_name}\n"
-                f"Gwaji: {index}/{total}\n"
-                f"Status: {result['status']}\n"
-                f"HTTP: 200\n"
-                f"Lokaci: {elapsed:.1f}s\n"
-                f"Finish reason: {finish_reason}\n"
-                f"Google Search metadata: "
-                f"{'YES' if metadata.get('grounding_present') else 'NOT RETURNED'}\n\n"
-                "AMSA:\n"
-                "--------------------\n"
-                f"{answer[:4500]}\n"
-                "--------------------\n\n"
-                f"{grounding_text[:2000]}"
-            )
-        )
-
-        return result
-
-    except requests.exceptions.Timeout as error:
-
-        result["status"] = "TIMEOUT"
-
-        result["seconds"] = time.time() - started
-
-        result["error"] = str(error)
-
-        logging.exception(
-            "MOVIE TEST MODEL TIMEOUT | %s",
-            model_name
-        )
-
-        movie_test_send_long(
-            user_chat_id,
-            (
-                "GEMINI TIMEOUT\n"
-                f"Model: {model_name}\n"
-                f"Lokaci: {result['seconds']:.1f}s\n"
-                f"Error: {str(error)[:1200]}\n"
-                "Ana ci gaba da model na gaba."
-            )
-        )
-
-        return result
-
-    except requests.exceptions.RequestException as error:
-
-        result["status"] = "NETWORK_ERROR"
-
-        result["seconds"] = time.time() - started
-
-        result["error"] = str(error)
-
-        logging.exception(
-            "MOVIE TEST NETWORK ERROR | %s",
-            model_name
-        )
-
-        movie_test_send_long(
-            user_chat_id,
-            (
-                "NETWORK ERROR\n"
-                f"Model: {model_name}\n"
-                f"Error: {str(error)[:1200]}\n"
-                "Ana ci gaba da model na gaba."
-            )
-        )
-
-        return result
-
-    except Exception as error:
-
-        result["status"] = "UNEXPECTED_ERROR"
-
-        result["seconds"] = time.time() - started
-
-        result["error"] = str(error)
-
-        logging.exception(
-            "MOVIE TEST UNEXPECTED ERROR | %s",
-            model_name
-        )
-
-        movie_test_send_long(
-            user_chat_id,
-            (
-                "UNEXPECTED MODEL ERROR\n"
-                f"Model: {model_name}\n"
-                f"Error: {str(error)[:1200]}\n"
-                "Ana ci gaba da model na gaba."
-            )
-        )
-
-        return result
-
-
-# ============================================================
-# 11. RUN ALL ORIGINAL MODELS — GOOGLE SEARCH ON
-# ============================================================
-
-def movie_test_run_original_models(
-    image_bytes_list,
-    user_chat_id
-):
-
-    if not GEMINI_API_KEY:
-
-        raise RuntimeError(
-            "GEMINI_API_KEY bai kasance a Render ba."
-        )
-
-    if not GEMINI_MODELS:
-
-        raise RuntimeError(
-            "GEMINI_MODELS babu models."
-        )
-
-    # Keep existing model names unchanged.
-    # Remove duplicate entries for this test only.
-    models = list(
-        dict.fromkeys(GEMINI_MODELS)
-    )
-
-    total = len(models)
-
-    movie_test_debug(
-        user_chat_id,
-        (
-            "TEST — ALL ORIGINAL GEMINI MODELS\n"
-            "━━━━━━━━━━━━━━━━━━━━\n"
-            f"Models: {total}\n"
-            "Images: ON\n"
-            "Google Search: ON\n\n"
-            "Za a gwada duk models daya bayan daya.\n"
-            "Ko wani ya bada amsa, ba za a tsaya ba."
-        )
-    )
-
-    # Build one request body and reuse the same images.
-    request_body = movie_test_build_request(
-        image_bytes_list
-    )
-
-    results = []
-
-    for index, model_name in enumerate(
-        models,
-        start=1
-    ):
-
-        result = movie_test_one_model(
-            model_name=model_name,
-            request_body=request_body,
-            user_chat_id=user_chat_id,
-            index=index,
-            total=total
-        )
-
-        results.append(result)
-
-    return results
-
-
-# ============================================================
-# 12. FINAL SUMMARY
-# ============================================================
-
-def movie_test_make_summary(
-    user_chat_id,
-    results,
-    started
-):
-
-    total_seconds = time.time() - started
-
-    success = 0
-    incomplete = 0
-    errors = 0
-
-    lines = [
-
-        "FINAL MOVIE TEST REPORT",
-
-        "━━━━━━━━━━━━━━━━━━━━",
-
-        f"Models tested: {len(results)}",
-
-        "Images: ON",
-
-        "Google Search: ON",
-
-        ""
-
-    ]
-
-    for item in results:
-
-        status = item["status"]
-
-        if status == "SUCCESS":
-
-            success += 1
-
-        elif status == "INCOMPLETE_MAX_TOKENS":
-
-            incomplete += 1
-
-        else:
-
-            errors += 1
-
-        lines.append(
-            f"{item['model']} | {status} | "
-            f"{item['seconds']:.1f}s"
-        )
-
-    lines.extend([
-
-        "",
-
-        "RESULT COUNTS",
-
-        f"SUCCESS: {success}",
-
-        f"INCOMPLETE: {incomplete}",
-
-        f"ERROR / EMPTY / BLOCKED: {errors}",
-
-        f"TOTAL TIME: {total_seconds:.1f}s",
-
-        "",
-
-        "An gwada duk unique models da suke cikin "
-        "GEMINI_MODELS ba tare da canza list din ba.",
-
-        "Google Search an kunna shi a request na kowane model."
-
-    ])
-
-    movie_test_send_long(
-        user_chat_id,
-        "\n".join(lines)
-    )
-
-    movie_test_log(
-        "FINAL_REPORT",
-        user=user_chat_id,
-        tested=len(results),
-        success=success,
-        incomplete=incomplete,
-        errors=errors,
-        seconds=round(total_seconds, 2)
-    )
-
-
-# ============================================================
-# 13. BACKGROUND TEST RUNNER
-# ============================================================
-
-def movie_test_run(
-    key,
-    token,
-    photo_ids,
-    progress_id
-):
-
-    started = time.time()
-
-    try:
-
-        if not GEMINI_API_KEY:
-
-            raise RuntimeError(
-                "GEMINI_API_KEY bai kasance a Render ba."
-            )
-
-        movie_test_debug(
-            key[0],
-            (
-                "AN FARA GWADIN FIM\n"
-                "━━━━━━━━━━━━━━━━━━━━\n"
-                f"Hotuna: {len(photo_ids)}\n"
-                "Images: ON\n"
-                "Google Search: ON\n"
-                "Ana shirya gwajin..."
-            ),
-            progress_id
-        )
-
-        # Download photos only once.
-        image_bytes_list = movie_test_download_photos(
-            photo_ids,
-            key[0],
-            progress_id
-        )
-
-        # Test all models with Google Search ON.
-        results = movie_test_run_original_models(
-            image_bytes_list,
-            key[0]
-        )
-
-        # Final summary.
-        movie_test_make_summary(
-            user_chat_id=key[0],
-            results=results,
-            started=started
-        )
-
-    except Exception as error:
-
-        logging.exception(
-            "MOVIE TEST FINAL FAILURE | user=%s",
-            key[1]
-        )
-
-        movie_test_send_long(
-            key[0],
-            (
-                "MOVIE TEST GENERAL FAILURE\n"
-                "━━━━━━━━━━━━━━━━━━━━\n"
-                f"Error: {str(error)[:2500]}\n"
-                f"Elapsed: {time.time() - started:.1f}s\n"
-                "Ka iya sake gwadawa da hotuna."
-            )
-        )
-
-    finally:
-
-        with MOVIE_TEST_LOCK:
-
-            current = MOVIE_TEST_SESSIONS.get(key)
-
-            if current and current["token"] == token:
-
-                timer = current.get("timer")
-
-                if timer:
-                    timer.cancel()
-
-                MOVIE_TEST_SESSIONS.pop(
-                    key,
-                    None
-                )
-
-        movie_test_log(
-            "SESSION_FINISHED",
-            user=key[1],
-            seconds=round(
-                time.time() - started,
-                2
-            )
-        )
-
-
-# ============================================================
-# 14. YES / NO CALLBACK
-# ============================================================
-
-@bot.callback_query_handler(
-    func=lambda call: (
-        call.data
-        and call.data.startswith("mvtest:")
-    )
-)
-def movie_test_callback(call):
-
-    try:
-
-        parts = call.data.split(":", 2)
-
-        if len(parts) != 3:
-
-            bot.answer_callback_query(
-                call.id,
-                "Button bai cika ba."
-            )
-
-            return
-
-        _, action, token = parts
-
-        key = (
-            call.message.chat.id,
-            call.from_user.id
-        )
-
-        with MOVIE_TEST_LOCK:
-
-            session = MOVIE_TEST_SESSIONS.get(key)
-
-            if not session:
-
-                bot.answer_callback_query(
-                    call.id,
-                    "Wannan gwajin ya kare."
-                )
-
-                return
-
-            if session["token"] != token:
-
-                bot.answer_callback_query(
-                    call.id,
-                    "Wannan gwajin ya kare."
-                )
-
-                return
-
-            if session["processing"]:
-
-                bot.answer_callback_query(
-                    call.id,
-                    "Ana gudanar da gwajin yanzu."
-                )
-
-                return
-
-            if action == "no":
-
-                timer = session.get("timer")
-
-                if timer:
-                    timer.cancel()
-
-                MOVIE_TEST_SESSIONS.pop(
-                    key,
-                    None
-                )
-
-                bot.answer_callback_query(
-                    call.id,
-                    "An soke gwajin."
-                )
-
-                bot.edit_message_text(
-                    "An soke gwajin gano fim.\n"
-                    "Za ka iya sake aika hotuna.",
-                    key[0],
-                    call.message.message_id
-                )
-
-                return
-
-            if action != "yes":
-
-                bot.answer_callback_query(
-                    call.id,
-                    "Ba a gane zabi ba."
-                )
-
-                return
-
-            photo_ids = list(
-                session["photos"]
-            )
-
-            if not photo_ids:
-
-                bot.answer_callback_query(
-                    call.id,
-                    "Babu hotuna."
-                )
-
-                return
-
-            session["processing"] = True
-
-            timer = session.get("timer")
-
-            if timer:
-                timer.cancel()
-
-        bot.answer_callback_query(
-            call.id,
-            "An fara gwajin."
-        )
-
-        progress_id = movie_test_debug(
-            key[0],
-            (
-                "AN TABBATAR\n"
-                "━━━━━━━━━━━━━━━━━━━━\n"
-                "All original models\n"
-                "Images: ON\n"
-                "Google Search: ON\n"
-                "Ana fara gwaji..."
-            ),
-            call.message.message_id
-        )
-
-        worker = threading.Thread(
-            target=movie_test_run,
-            args=(
-                key,
-                token,
-                photo_ids,
-                progress_id
-            ),
-            daemon=True,
-            name="independent-movie-test"
-        )
-
-        worker.start()
-
-    except Exception as error:
-
-        logging.exception(
-            "MOVIE TEST CALLBACK FAILURE"
-        )
-
-        try:
-
-            bot.answer_callback_query(
-                call.id,
-                "An samu kuskure."
-            )
-
-        except Exception:
-
-            pass
-
-        try:
-
-            bot.send_message(
-                call.message.chat.id,
-                "CALLBACK ERROR:\n"
-                + str(error)[:1000]
-            )
-
-        except Exception:
-
-            logging.exception(
-                "MOVIE TEST CALLBACK ERROR DELIVERY FAILED"
-            )
-
-
-# ============================================================
-# END INDEPENDENT GEMINI PHOTO MOVIE TEST
-# ============================================================
-
-
 
 # BOT 2 — INSTANT GROUP MESSAGE LISTENER + DEBUG
 # CLIP_CHANNEL_VIDEO VARIABLE REMAINS UNCHANGED
@@ -2120,17 +671,43 @@ def clip2_admin_send(message):
         return None
 
 
-def clip2_gemini_admin_send(message):
-    """Send Gemini diagnostics as a NEW message to the dedicated ADMIN_GEMI."""
+_BOT2_GEMINI_DEBUG_MESSAGES = {}
+_BOT2_GEMINI_DEBUG_LOCK = threading.RLock()
+
+
+def clip2_gemini_admin_send(message, append=False):
+    """Send or edit one task-scoped Gemini debug message for ADMIN_GEMI."""
     try:
         if not ADMIN_GEMI:
             BOT2_LOGGER.error("ADMIN_GEMI_NOT_CONFIGURED | %s", str(message)[:1500])
             return None
-        return bot.send_message(
-            int(ADMIN_GEMI),
-            str(message)[:3900],
-            parse_mode=None
-        )
+        text = str(message)
+        task_match = re.search(r"Task:\s*([0-9a-fA-F-]{8,})", text)
+        task_key = task_match.group(1) if task_match else None
+        if append and task_key:
+            with _BOT2_GEMINI_DEBUG_LOCK:
+                state = _BOT2_GEMINI_DEBUG_MESSAGES.get(task_key)
+                if state:
+                    combined = (state["text"] + "\n" + text).strip()
+                    combined = combined[-3900:]
+                    try:
+                        bot.edit_message_text(
+                            combined,
+                            chat_id=int(ADMIN_GEMI),
+                            message_id=state["message_id"],
+                            parse_mode=None
+                        )
+                        state["text"] = combined
+                        return state["message_id"]
+                    except Exception:
+                        BOT2_LOGGER.exception("ADMIN_GEMI_DEBUG_EDIT_FAILED")
+                sent = bot.send_message(int(ADMIN_GEMI), text[-3900:], parse_mode=None)
+                _BOT2_GEMINI_DEBUG_MESSAGES[task_key] = {
+                    "message_id": sent.message_id,
+                    "text": text[-3900:]
+                }
+                return sent
+        return bot.send_message(int(ADMIN_GEMI), text[:3900], parse_mode=None)
     except Exception:
         BOT2_LOGGER.exception("ADMIN_GEMI_SEND_FAILED")
         return None
@@ -3302,7 +1879,7 @@ def clip2_gemini_candidate_score(candidate):
     return score
 
 
-def clip2_gemini_identify(frame_paths, task_id, user_name, user_id, monitor_id):
+def _clip2_gemini_identify_one_api(frame_paths, task_id, user_name, user_id, monitor_id, api_key, api_number, boxoffice_prompt):
     """Try models until 3 VALID answers are received; API errors do not count.
 
     Model 1 may be accepted on its own only when it is complete and strongly
@@ -3311,8 +1888,8 @@ def clip2_gemini_identify(frame_paths, task_id, user_name, user_id, monitor_id):
     valid answer. The third valid answer is the tie-breaker, not the third API
     attempt. All failed/busy/incomplete model attempts are skipped and logged.
     """
-    if not GEMINI_API_KEY:
-        raise RuntimeError("GEMINI_API_KEY_MISSING")
+    if not api_key:
+        raise RuntimeError("DATABASE_API_KEY_EMPTY")
     if len(frame_paths) != BOT2_FRAME_COUNT:
         raise RuntimeError("GEMINI_REQUIRES_10_FRAMES")
 
@@ -3374,7 +1951,19 @@ DALILIN SHEKARA: ...
 DALILIN JARUMI: ...
 TABBACI: ...%
 """
-    parts = [{"text": prompt + "\n\n" + verification_rules}]
+    combined_tasks = (
+        "TASK 1 — BOX OFFICE COMPARISON (DO NOT USE THE IMAGES FOR THIS TASK):\n"
+        + boxoffice_prompt
+        + "\nUse reliable worldwide lifetime box-office gross figures. "
+          "Choose only from the supplied database list; do not invent titles or figures. "
+          "Return these exact lines: BOX_OFFICE_WINNER: [film title and year]; "
+          "BOX_OFFICE_GROSS: [worldwide gross or Unknown]; "
+          "BOX_OFFICE_REASON: [brief reason].\n\n"
+        "TASK 2 — MOVIE IDENTIFICATION: Now inspect all 10 attached frames and follow "
+        "the original Hausa movie-identification prompt and verification rules below. "
+        "Keep the movie-identification fields exactly as requested.\n\n"
+    )
+    parts = [{"text": combined_tasks + prompt + "\n\n" + verification_rules}]
     for frame_path in frame_paths:
         with open(frame_path, "rb") as image_file:
             raw = image_file.read()
@@ -3387,7 +1976,7 @@ TABBACI: ...%
 
     body = {
         "contents": [{"role": "user", "parts": parts}],
-        "generationConfig": {"temperature": 0.0, "maxOutputTokens": 650}
+        "generationConfig": {"temperature": 0.0, "maxOutputTokens": 1100}
     }
     failures = []
     candidates = []                 # Only valid, parseable model answers count.
@@ -3399,7 +1988,8 @@ TABBACI: ...%
     def admin_gem(stage, details):
         # Dedicated Gemini admin receives both normal progress and all errors.
         clip2_gemini_admin_send(
-            f"GEMINI DEBUG | {stage}\nTask: {task_id}\nUser: {user_id}\n{details}"
+            f"GEMINI DEBUG | {stage}\nTask: {task_id}\nUser: {user_id}\n{details}",
+            append=True
         )
 
     def title_key(value):
@@ -3428,7 +2018,7 @@ TABBACI: ...%
 
     admin_gem(
         "START",
-        f"Frames=10 | Models configured={len(GEMINI_MODELS)} | "
+        f"API #{api_number} | Frames=10 | Models configured={len(GEMINI_MODELS)} | "
         "Maximum VALID answers=3 (not maximum API attempts). "
         "Any error/empty/incomplete response is skipped and the next model is tried."
     )
@@ -3455,7 +2045,7 @@ TABBACI: ...%
             try:
                 response = requests.post(
                     url,
-                    headers={"Content-Type": "application/json", "x-goog-api-key": GEMINI_API_KEY},
+                    headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
                     json=request_body,
                     timeout=(20, 240)
                 )
@@ -3496,6 +2086,21 @@ TABBACI: ...%
 
                 response_parts = candidate_obj.get("content", {}).get("parts", [])
                 answer = "\n".join(part.get("text", "") for part in response_parts if part.get("text")).strip()
+                if answer:
+                    bo_match = re.search(
+                        r"BOX_OFFICE_WINNER\s*:\s*(.+?)(?:\n|$)", answer, re.I
+                    )
+                    if not bo_match:
+                        failure = f"{model_name}: BOX_OFFICE_RESULT_MISSING"
+                        failures.append(failure)
+                        admin_gem("MODEL MISSING BOX OFFICE ANSWER - SKIPPING", failure)
+                        continue
+                    _BOT2_BOX_OFFICE_RESULTS[str(task_id)] = {
+                        "answer": answer,
+                        "winner": bo_match.group(1).strip(),
+                        "api_number": api_number,
+                    }
+
                 if not answer:
                     failure = f"{model_name}: EMPTY_RESPONSE"
                     failures.append(failure)
@@ -3605,6 +2210,220 @@ TABBACI: ...%
         f"Valid answers: {len(candidates)}/3\nFailures/skips:\n{final_failures[:2300]}"
     )
     raise RuntimeError("ALL_GEMINI_MODELS_FAILED_OR_NO_VALID_CONSENSUS:\n" + final_failures)
+
+
+
+# ============================================================
+# DATABASE API ROTATION + BOX OFFICE DATA
+# Uses ONLY existing apis / box_office_movies columns.
+# ============================================================
+
+_BOT2_BOX_OFFICE_RESULTS = {}
+_BOT2_API_CHECKER_STARTED = False
+
+
+def clip2_get_enabled_apis():
+    conn = clip2_db()
+    try:
+        cur = conn.cursor()
+        cur.execute("""
+            SELECT id, api_name, api_key
+            FROM apis
+            WHERE status = 'ON'
+            ORDER BY id ASC
+        """)
+        return cur.fetchall()
+    finally:
+        conn.close()
+
+
+def clip2_get_box_office_movies():
+    conn = clip2_db()
+    try:
+        cur = conn.cursor()
+        cur.execute("""
+            SELECT movie_name_year
+            FROM box_office_movies
+            ORDER BY id ASC
+        """)
+        return [str(row[0]).strip() for row in cur.fetchall() if row and row[0]]
+    finally:
+        conn.close()
+
+
+def clip2_set_api_off(api_id, reason):
+    conn = clip2_db()
+    try:
+        cur = conn.cursor()
+        cur.execute("""
+            UPDATE apis
+            SET status = 'OFF',
+                disabled_at = NOW(),
+                disabled_reason = %s,
+                last_error = %s,
+                updated_at = NOW()
+            WHERE id = %s
+        """, (str(reason)[:1000], str(reason)[:2000], api_id))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def clip2_touch_api(api_id):
+    conn = clip2_db()
+    try:
+        cur = conn.cursor()
+        cur.execute("""
+            UPDATE apis
+            SET last_used_at = NOW(),
+                updated_at = NOW()
+            WHERE id = %s
+        """, (api_id,))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def clip2_reactivate_expired_apis():
+    conn = clip2_db()
+    try:
+        cur = conn.cursor()
+        cur.execute("""
+            UPDATE apis
+            SET status = 'ON',
+                disabled_at = NULL,
+                disabled_reason = NULL,
+                updated_at = NOW()
+            WHERE status = 'OFF'
+              AND disabled_at IS NOT NULL
+              AND disabled_at <= NOW() - INTERVAL '25 hours'
+        """)
+        count = cur.rowcount
+        conn.commit()
+        if count:
+            clip2_gemini_admin_send(
+                f"API CHECKER: An mayar da API {count} zuwa ON bayan awanni 25."
+            )
+        return count
+    except Exception:
+        conn.rollback()
+        BOT2_LOGGER.exception("API AUTO-REACTIVATION FAILED")
+        return 0
+    finally:
+        conn.close()
+
+
+def clip2_api_reactivation_loop():
+    while not _BOT2_STOP.wait(3600):
+        clip2_reactivate_expired_apis()
+
+
+def clip2_start_api_reactivation_checker():
+    global _BOT2_API_CHECKER_STARTED
+    if _BOT2_API_CHECKER_STARTED:
+        return
+    _BOT2_API_CHECKER_STARTED = True
+    # Run once at startup, then sleep one hour between checks.
+    clip2_reactivate_expired_apis()
+    threading.Thread(
+        target=clip2_api_reactivation_loop,
+        daemon=True,
+        name="bot2-api-reactivation"
+    ).start()
+
+
+def clip2_send_box_office_result(task_id):
+    result = _BOT2_BOX_OFFICE_RESULTS.pop(str(task_id), None)
+    if not result:
+        return False
+    group_id = globals().get("G_BOT")
+    if not group_id:
+        clip2_gemini_admin_send(
+            "BOX OFFICE ANSWER READY, amma ba a aika ba: G_BOT bai kasance a code ba tukuna.\n"
+            + result.get("winner", "")
+        )
+        return False
+    answer = result.get("answer", "")
+    match = re.search(
+        r"(BOX_OFFICE_WINNER\s*:.*?(?:\nBOX_OFFICE_GROSS\s*:.*)?(?:\nBOX_OFFICE_REASON\s*:.*)?)(?:\n|$)",
+        answer, re.I | re.S
+    )
+    message = (
+        "🏆 BOX OFFICE RESULT\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        + (match.group(1).strip() if match else result.get("winner", ""))
+        + f"\n\nTask: {task_id}\nAPI: #{result.get('api_number')}"
+    )
+    try:
+        bot.send_message(int(group_id), message, parse_mode=None)
+        return True
+    except Exception:
+        BOT2_LOGGER.exception("BOX OFFICE RESULT SEND FAILED")
+        return False
+
+
+def clip2_gemini_identify(frame_paths, task_id, user_name, user_id, monitor_id):
+    if len(frame_paths) != BOT2_FRAME_COUNT:
+        raise RuntimeError("GEMINI_REQUIRES_10_FRAMES")
+
+    api_rows = clip2_get_enabled_apis()
+    if not api_rows:
+        raise RuntimeError("NO_ENABLED_API_KEYS_IN_APIS_TABLE")
+
+    movie_rows = clip2_get_box_office_movies()
+    if not movie_rows:
+        raise RuntimeError("BOX_OFFICE_MOVIES_TABLE_EMPTY")
+
+    boxoffice_prompt = (
+        "The following movie titles and release years were read from the box_office_movies "
+        "database table. Compare their worldwide lifetime box-office earnings and identify "
+        "the highest-grossing title among this list only:\n"
+        + "\n".join(f"- {name}" for name in movie_rows)
+    )
+
+    last_error = None
+    for api_number, (api_id, api_name, api_key) in enumerate(api_rows, start=1):
+        api_label = api_name or f"API {api_number}"
+        _BOT2_BOX_OFFICE_RESULTS.pop(str(task_id), None)
+        clip2_touch_api(api_id)
+
+        for round_number in (1, 2):
+            # Each pass starts with a fresh candidate set inside the model routine.
+            try:
+                result = _clip2_gemini_identify_one_api(
+                    frame_paths, task_id, user_name, user_id, monitor_id,
+                    api_key, api_number, boxoffice_prompt
+                )
+                clip2_send_box_office_result(task_id)
+                clip2_gemini_admin_send(
+                    f"API #{api_number} ({api_label}) completed task in pass {round_number}."
+                )
+                return result
+            except Exception as error:
+                last_error = error
+                clip2_gemini_admin_send(
+                    f"API #{api_number} ({api_label}) | PASS {round_number}/2 FAILED\n"
+                    f"{str(error)[:1800]}"
+                )
+
+        # Only after two complete model-list passes failed is this API disabled.
+        clip2_set_api_off(api_id, f"Two complete model passes failed: {last_error}")
+        clip2_gemini_admin_send(
+            f"API #{api_number} ({api_label}) an mayar da shi OFF bayan passes biyu "
+            "na dukkan Gemini models sun kasa kammala aikin."
+        )
+        _BOT2_BOX_OFFICE_RESULTS.pop(str(task_id), None)
+
+    raise RuntimeError(
+        "ALL_DATABASE_APIS_EXHAUSTED_AFTER_TWO_MODEL_PASSES: "
+        + str(last_error or "No valid Gemini result")
+    )
 
 
 def bot2_pyro_run_async(coroutine, timeout=180):
@@ -4916,11 +3735,8 @@ def clip2_startup():
         # 1. CONFIGURATION
         # ----------------------------------------------------
 
-        if not GEMINI_API_KEY:
-
-            raise RuntimeError(
-                "GEMINI_API_KEY_MISSING"
-            )
+        if not clip2_get_enabled_apis():
+            raise RuntimeError("NO_ENABLED_API_KEYS_IN_APIS_TABLE")
 
         if not GEMINI_MODELS:
 
@@ -5054,8 +3870,10 @@ def clip2_startup():
         )
 
         # ----------------------------------------------------
-        # 7. START DATABASE POLLER
+        # 7. START DATABASE POLLER + API REACTIVATION CHECKER
         # ----------------------------------------------------
+
+        clip2_start_api_reactivation_checker()
 
         for worker_id in BOT2_WORKER_IDS:
             threading.Thread(
@@ -5119,6 +3937,1232 @@ def clip2_startup():
 # ============================================================
 # END PROGRAM SYSTEM
 # ============================================================
+
+
+# ============================================================
+# BOT 2 — ADMIN API & FILM DATABASE MANAGEMENT
+# ONLY ADMIN_ID CAN ACCESS
+#
+# COMMAND: /fimapi
+#
+# FEATURES:
+# 1. API MANAGEMENT
+# 2. FILM NAME MANAGEMENT
+# 3. ADD / REMOVE / LIST / REMOVE ALL
+# 4. 60 SECONDS SESSION TIMEOUT
+# 5. AUTOMATIC SESSION CANCELLATION
+# 6. DELETE ADMIN API MESSAGE AFTER SAVING
+# 7. ALL DATA STORED IN ALL CHAT DATABASE
+# 8. ONLY ADMIN_ID CAN USE THIS SYSTEM
+# ============================================================
+
+import threading
+import time
+import logging
+
+# ============================================================
+# CONFIGURATION
+# ============================================================
+
+FIMAPI_TIMEOUT_SECONDS = 60
+
+FIMAPI_SESSIONS = {}
+FIMAPI_SESSION_LOCK = threading.RLock()
+
+FIMAPI_LOGGER = logging.getLogger("FIMAPI_ADMIN")
+
+
+# ============================================================
+# ADMIN SECURITY
+# ============================================================
+
+def fimapi_is_admin(user_id):
+
+    try:
+        return (
+            bool(ADMIN_ID)
+            and int(user_id) == int(ADMIN_ID)
+        )
+
+    except Exception:
+        return False
+
+
+# ============================================================
+# SESSION MANAGEMENT
+# ============================================================
+
+def fimapi_session_active(user_id):
+
+    user_id = int(user_id)
+
+    with FIMAPI_SESSION_LOCK:
+
+        session = FIMAPI_SESSIONS.get(user_id)
+
+        if not session:
+            return False
+
+        if time.monotonic() >= session["expires_at"]:
+
+            timer = session.get("timer")
+
+            if timer:
+                timer.cancel()
+
+            FIMAPI_SESSIONS.pop(user_id, None)
+
+            return False
+
+        return True
+
+
+def fimapi_timeout_session(user_id, token):
+
+    user_id = int(user_id)
+
+    with FIMAPI_SESSION_LOCK:
+
+        session = FIMAPI_SESSIONS.get(user_id)
+
+        if not session:
+            return
+
+        if session.get("token") != token:
+            return
+
+        if time.monotonic() < session["expires_at"]:
+            return
+
+        FIMAPI_SESSIONS.pop(user_id, None)
+
+    try:
+
+        bot.send_message(
+            user_id,
+            "⏰ <b>SESSION EXPIRED</b>\n\n"
+            "An soke aikin Fim API saboda "
+            "an yi shiru na minti ɗaya.\n\n"
+            "Ba a ci gaba da tsohon aikin ba.\n"
+            "Idan kana son sake amfani da system:\n\n"
+            "/fimapi\n\n"
+            "Sai ka sake danna button.",
+            parse_mode="HTML"
+        )
+
+    except Exception:
+
+        FIMAPI_LOGGER.exception(
+            "FIMAPI TIMEOUT NOTIFICATION FAILED"
+        )
+
+
+def fimapi_set_session(user_id, mode):
+
+    user_id = int(user_id)
+
+    with FIMAPI_SESSION_LOCK:
+
+        old_session = FIMAPI_SESSIONS.get(user_id)
+
+        if old_session:
+
+            old_timer = old_session.get("timer")
+
+            if old_timer:
+                old_timer.cancel()
+
+        token = object()
+
+        expires_at = (
+            time.monotonic() + FIMAPI_TIMEOUT_SECONDS
+        )
+
+        timer = threading.Timer(
+            FIMAPI_TIMEOUT_SECONDS,
+            fimapi_timeout_session,
+            args=(user_id, token)
+        )
+
+        timer.daemon = True
+
+        FIMAPI_SESSIONS[user_id] = {
+            "mode": mode,
+            "token": token,
+            "expires_at": expires_at,
+            "timer": timer
+        }
+
+        timer.start()
+
+
+def fimapi_refresh_session(user_id):
+
+    user_id = int(user_id)
+
+    with FIMAPI_SESSION_LOCK:
+
+        session = FIMAPI_SESSIONS.get(user_id)
+
+        if not session:
+            return False
+
+        old_timer = session.get("timer")
+
+        if old_timer:
+            old_timer.cancel()
+
+        token = session["token"]
+
+        session["expires_at"] = (
+            time.monotonic() + FIMAPI_TIMEOUT_SECONDS
+        )
+
+        timer = threading.Timer(
+            FIMAPI_TIMEOUT_SECONDS,
+            fimapi_timeout_session,
+            args=(user_id, token)
+        )
+
+        timer.daemon = True
+
+        session["timer"] = timer
+
+        timer.start()
+
+        return True
+
+
+def fimapi_close_session(user_id):
+
+    user_id = int(user_id)
+
+    with FIMAPI_SESSION_LOCK:
+
+        session = FIMAPI_SESSIONS.pop(
+            user_id,
+            None
+        )
+
+        if session:
+
+            timer = session.get("timer")
+
+            if timer:
+                timer.cancel()
+
+
+def fimapi_get_session(user_id):
+
+    user_id = int(user_id)
+
+    with FIMAPI_SESSION_LOCK:
+
+        session = FIMAPI_SESSIONS.get(user_id)
+
+        if not session:
+            return None
+
+        if time.monotonic() >= session["expires_at"]:
+
+            timer = session.get("timer")
+
+            if timer:
+                timer.cancel()
+
+            FIMAPI_SESSIONS.pop(user_id, None)
+
+            return None
+
+        return session["mode"]
+
+
+# ============================================================
+# DATABASE TABLES
+# EXISTING ALL CHAT DATABASE
+# ============================================================
+
+def fimapi_create_tables():
+
+    conn = get_all_chat_db_conn()
+
+    try:
+
+        cur = conn.cursor()
+
+        # ---------------- API TABLE ----------------
+
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS apis (
+                id BIGSERIAL PRIMARY KEY,
+                api_name TEXT,
+                api_key TEXT NOT NULL UNIQUE,
+
+                status VARCHAR(10) NOT NULL DEFAULT 'ON'
+                    CHECK (status IN ('ON', 'OFF')),
+
+                disabled_at TIMESTAMPTZ,
+                disabled_reason TEXT,
+
+                last_used_at TIMESTAMPTZ,
+                last_error TEXT,
+
+                created_at TIMESTAMPTZ DEFAULT NOW(),
+                updated_at TIMESTAMPTZ DEFAULT NOW()
+            )
+        """)
+
+        cur.execute("""
+            CREATE INDEX IF NOT EXISTS idx_apis_status
+            ON apis(status, id)
+        """)
+
+        cur.execute("""
+            CREATE INDEX IF NOT EXISTS idx_apis_disabled_at
+            ON apis(disabled_at)
+            WHERE status = 'OFF'
+        """)
+
+        # ---------------- FILM TABLE ----------------
+
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS box_office_movies (
+                id BIGSERIAL PRIMARY KEY,
+                movie_name_year TEXT NOT NULL,
+                added_by BIGINT,
+                created_at TIMESTAMPTZ DEFAULT NOW()
+            )
+        """)
+
+        cur.execute("""
+            CREATE UNIQUE INDEX IF NOT EXISTS
+            idx_box_office_movies_name_year
+            ON box_office_movies (
+                LOWER(TRIM(movie_name_year))
+            )
+        """)
+
+        conn.commit()
+
+        print(
+            "FIMAPI DATABASE TABLES READY"
+        )
+
+    except Exception:
+
+        conn.rollback()
+
+        FIMAPI_LOGGER.exception(
+            "FIMAPI TABLE CREATION FAILED"
+        )
+
+        raise
+
+    finally:
+
+        conn.close()
+
+
+fimapi_create_tables()
+
+
+# ============================================================
+# DELETE MESSAGE HELPER
+# ============================================================
+
+def fimapi_delete_admin_message(message):
+
+    try:
+
+        bot.delete_message(
+            chat_id=message.chat.id,
+            message_id=message.message_id
+        )
+
+        return True
+
+    except Exception:
+
+        FIMAPI_LOGGER.warning(
+            "ADMIN MESSAGE DELETE FAILED"
+        )
+
+        return False
+
+
+# ============================================================
+# ADMIN MAIN MENU
+# ============================================================
+
+def fimapi_main_menu(chat_id):
+
+    markup = types.InlineKeyboardMarkup(
+        row_width=2
+    )
+
+    markup.add(
+
+        types.InlineKeyboardButton(
+            "🔑 API",
+            callback_data="fimapi_api"
+        ),
+
+        types.InlineKeyboardButton(
+            "🎬 Filmname",
+            callback_data="fimapi_film"
+        )
+
+    )
+
+    bot.send_message(
+        chat_id,
+
+        "⚙️ <b>ADMIN DATABASE MANAGEMENT</b>\n\n"
+        "Zaɓi abin da kake son sarrafawa:\n\n"
+        "⏱️ Session timeout: 60 seconds",
+
+        reply_markup=markup,
+        parse_mode="HTML"
+    )
+
+
+# ============================================================
+# /fimapi COMMAND
+# ============================================================
+
+@bot.message_handler(
+    commands=["fimapi"],
+    func=lambda message: (
+        message.chat.type == "private"
+        and message.from_user is not None
+        and fimapi_is_admin(message.from_user.id)
+    )
+)
+def fimapi_start(message):
+
+    admin_id = message.from_user.id
+
+    fimapi_set_session(
+        admin_id,
+        "MENU"
+    )
+
+    fimapi_main_menu(
+        message.chat.id
+    )
+
+
+# ============================================================
+# CALLBACK BUTTONS
+# ============================================================
+
+@bot.callback_query_handler(
+    func=lambda call: call.data in (
+        "fimapi_api",
+        "fimapi_film"
+    )
+)
+def fimapi_callback(call):
+
+    if not fimapi_is_admin(call.from_user.id):
+
+        bot.answer_callback_query(
+            call.id,
+            "Ba ka da izinin amfani da wannan system."
+        )
+
+        return
+
+    if call.message.chat.type != "private":
+
+        bot.answer_callback_query(
+            call.id,
+            "Ana amfani da wannan system a private chat kawai."
+        )
+
+        return
+
+    if not fimapi_session_active(call.from_user.id):
+
+        bot.answer_callback_query(
+            call.id,
+            "Session ya ƙare. Ka sake fara /fimapi."
+        )
+
+        return
+
+    if call.data == "fimapi_api":
+
+        fimapi_set_session(
+            call.from_user.id,
+            "API"
+        )
+
+        text = (
+            "🔑 <b>API MANAGEMENT</b>\n\n"
+
+            "<b>ADD API</b>\n"
+            "Add\n"
+            "API_KEY_1\n"
+            "API_KEY_2\n\n"
+
+            "<b>REMOVE API</b>\n"
+            "Remove\n"
+            "API_KEY_1\n"
+            "API_KEY_2\n\n"
+
+            "<b>LIST</b>\n"
+            "List API\n\n"
+
+            "<b>REMOVE ALL</b>\n"
+            "Remove All\n\n"
+
+            "⏱️ Idan an yi shiru na minti ɗaya "
+            "za a soke session."
+        )
+
+    else:
+
+        fimapi_set_session(
+            call.from_user.id,
+            "FILM"
+        )
+
+        text = (
+            "🎬 <b>FILM NAME MANAGEMENT</b>\n\n"
+
+            "<b>ADD FILM</b>\n"
+            "Add name\n"
+            "Gargadi 2026\n"
+            "Rajasaab 2024\n\n"
+
+            "<b>REMOVE FILM</b>\n"
+            "Remove name\n"
+            "Gargadi 2026\n\n"
+
+            "<b>LIST FILMS</b>\n"
+            "List name\n\n"
+
+            "⏱️ Idan an yi shiru na minti ɗaya "
+            "za a soke session."
+        )
+
+    bot.answer_callback_query(
+        call.id
+    )
+
+    bot.send_message(
+        call.message.chat.id,
+        text,
+        parse_mode="HTML"
+    )
+
+
+# ============================================================
+# SEND LONG LISTS
+# ============================================================
+
+def fimapi_send_chunks(
+    chat_id,
+    heading,
+    lines
+):
+
+    if not lines:
+
+        bot.send_message(
+            chat_id,
+            heading + "\n\nBabu wani abu a database."
+        )
+
+        return
+
+    current = heading + "\n\n"
+
+    for line in lines:
+
+        addition = str(line) + "\n"
+
+        if len(current) + len(addition) > 3800:
+
+            bot.send_message(
+                chat_id,
+                current,
+                parse_mode=None
+            )
+
+            current = ""
+
+        current += addition
+
+    if current.strip():
+
+        bot.send_message(
+            chat_id,
+            current,
+            parse_mode=None
+        )
+
+
+# ============================================================
+# API — ADD
+# ============================================================
+
+def fimapi_add_apis(api_keys, admin_id):
+
+    conn = get_all_chat_db_conn()
+
+    added = 0
+    duplicates = 0
+
+    try:
+
+        cur = conn.cursor()
+
+        for key in api_keys:
+
+            key = key.strip()
+
+            if not key:
+                continue
+
+            cur.execute("""
+                INSERT INTO apis (
+                    api_name,
+                    api_key,
+                    status
+                )
+                VALUES (%s, %s, 'ON')
+
+                ON CONFLICT (api_key)
+                DO NOTHING
+
+                RETURNING id
+            """, (
+                "API",
+                key
+            ))
+
+            if cur.fetchone():
+                added += 1
+
+            else:
+                duplicates += 1
+
+        conn.commit()
+
+    except Exception:
+
+        conn.rollback()
+        raise
+
+    finally:
+
+        conn.close()
+
+    return added, duplicates
+
+
+# ============================================================
+# API — REMOVE
+# ============================================================
+
+def fimapi_remove_apis(api_keys):
+
+    conn = get_all_chat_db_conn()
+
+    removed = 0
+
+    try:
+
+        cur = conn.cursor()
+
+        for key in api_keys:
+
+            key = key.strip()
+
+            if not key:
+                continue
+
+            cur.execute("""
+                DELETE FROM apis
+                WHERE api_key = %s
+            """, (key,))
+
+            removed += cur.rowcount
+
+        conn.commit()
+
+    except Exception:
+
+        conn.rollback()
+        raise
+
+    finally:
+
+        conn.close()
+
+    return removed
+
+
+# ============================================================
+# API — LIST
+# ============================================================
+
+def fimapi_list_apis(chat_id):
+
+    conn = get_all_chat_db_conn()
+
+    try:
+
+        cur = conn.cursor()
+
+        cur.execute("""
+            SELECT id, api_key, status
+            FROM apis
+            ORDER BY id ASC
+        """)
+
+        rows = cur.fetchall()
+
+    finally:
+
+        conn.close()
+
+    lines = [
+        f"{api_key} = {status}"
+        for api_id, api_key, status in rows
+    ]
+
+    fimapi_send_chunks(
+        chat_id,
+        f"🔑 API LIST | TOTAL: {len(rows)}",
+        lines
+    )
+
+
+# ============================================================
+# API — REMOVE ALL
+# ============================================================
+
+def fimapi_remove_all_apis():
+
+    conn = get_all_chat_db_conn()
+
+    try:
+
+        cur = conn.cursor()
+
+        cur.execute("""
+            DELETE FROM apis
+        """)
+
+        removed = cur.rowcount
+
+        conn.commit()
+
+        return removed
+
+    except Exception:
+
+        conn.rollback()
+        raise
+
+    finally:
+
+        conn.close()
+
+
+# ============================================================
+# FILM — ADD
+# ============================================================
+
+def fimapi_add_movies(
+    movie_names,
+    admin_id
+):
+
+    conn = get_all_chat_db_conn()
+
+    added = 0
+    duplicates = 0
+
+    try:
+
+        cur = conn.cursor()
+
+        for movie in movie_names:
+
+            movie = movie.strip()
+
+            if not movie:
+                continue
+
+            cur.execute("""
+                INSERT INTO box_office_movies (
+                    movie_name_year,
+                    added_by
+                )
+                VALUES (%s, %s)
+
+                ON CONFLICT DO NOTHING
+
+                RETURNING id
+            """, (
+                movie,
+                int(admin_id)
+            ))
+
+            if cur.fetchone():
+                added += 1
+
+            else:
+                duplicates += 1
+
+        conn.commit()
+
+    except Exception:
+
+        conn.rollback()
+        raise
+
+    finally:
+
+        conn.close()
+
+    return added, duplicates
+
+
+# ============================================================
+# FILM — REMOVE
+# ============================================================
+
+def fimapi_remove_movies(movie_names):
+
+    conn = get_all_chat_db_conn()
+
+    removed = 0
+
+    try:
+
+        cur = conn.cursor()
+
+        for movie in movie_names:
+
+            movie = movie.strip()
+
+            if not movie:
+                continue
+
+            cur.execute("""
+                DELETE FROM box_office_movies
+
+                WHERE LOWER(TRIM(movie_name_year))
+                    = LOWER(TRIM(%s))
+            """, (movie,))
+
+            removed += cur.rowcount
+
+        conn.commit()
+
+    except Exception:
+
+        conn.rollback()
+        raise
+
+    finally:
+
+        conn.close()
+
+    return removed
+
+
+# ============================================================
+# FILM — LIST
+# ============================================================
+
+def fimapi_list_movies(chat_id):
+
+    conn = get_all_chat_db_conn()
+
+    try:
+
+        cur = conn.cursor()
+
+        cur.execute("""
+            SELECT id, movie_name_year
+            FROM box_office_movies
+            ORDER BY id ASC
+        """)
+
+        rows = cur.fetchall()
+
+    finally:
+
+        conn.close()
+
+    lines = [
+        f"{movie_id}. {movie_name}"
+        for movie_id, movie_name in rows
+    ]
+
+    fimapi_send_chunks(
+        chat_id,
+        f"🎬 FILM NAME LIST | TOTAL: {len(rows)}",
+        lines
+    )
+
+
+# ============================================================
+# SESSION MESSAGE HANDLER
+#
+# Only ADMIN_ID
+# Private chat only
+# Active session only
+# No session = silent
+# ============================================================
+
+@bot.message_handler(
+    content_types=["text"],
+
+    func=lambda message: (
+        message.chat.type == "private"
+
+        and message.from_user is not None
+
+        and fimapi_is_admin(
+            message.from_user.id
+        )
+
+        and fimapi_session_active(
+            message.from_user.id
+        )
+
+        and not (
+            message.text or ""
+        ).strip().lower().startswith("/fimapi")
+    )
+)
+def fimapi_session_handler(message):
+
+    admin_id = int(
+        message.from_user.id
+    )
+
+    chat_id = message.chat.id
+
+    text = (
+        message.text or ""
+    ).strip()
+
+    if not text:
+        return
+
+    # --------------------------------------------------------
+    # VERIFY SESSION
+    # --------------------------------------------------------
+
+    mode = fimapi_get_session(
+        admin_id
+    )
+
+    if not mode:
+        return
+
+    # Every incoming admin action resets the 60-second timer.
+    fimapi_refresh_session(
+        admin_id
+    )
+
+    # --------------------------------------------------------
+    # MENU SESSION
+    # --------------------------------------------------------
+
+    if mode == "MENU":
+
+        fimapi_main_menu(
+            chat_id
+        )
+
+        return
+
+    # --------------------------------------------------------
+    # PARSE MESSAGE
+    # --------------------------------------------------------
+
+    lines = [
+        line.strip()
+        for line in text.splitlines()
+        if line.strip()
+    ]
+
+    if not lines:
+
+        bot.send_message(
+            chat_id,
+            "❌ Babu bayanan da aka karɓa."
+        )
+
+        return
+
+    command = lines[0].lower().strip()
+
+    values = lines[1:]
+
+    # ========================================================
+    # EXECUTE COMMANDS
+    # ========================================================
+
+    try:
+
+        # ====================================================
+        # API SESSION
+        # ====================================================
+
+        if mode == "API":
+
+            # ---------------- ADD API ----------------
+
+            if command == "add":
+
+                if not values:
+
+                    bot.send_message(
+                        chat_id,
+                        "❌ Ka turo API keys a ƙasa da Add."
+                    )
+
+                    return
+
+                added, duplicates = fimapi_add_apis(
+                    values,
+                    admin_id
+                )
+
+                # Delete the admin's message only after DB commit.
+                fimapi_delete_admin_message(
+                    message
+                )
+
+                bot.send_message(
+                    chat_id,
+
+                    "✅ <b>API ADD COMPLETED</b>\n\n"
+                    f"An ƙara: {added}\n"
+                    f"Duplicates: {duplicates}\n\n"
+                    "🔐 An adana API keys a database.\n"
+                    "🧹 An yi ƙoƙarin goge saƙon da ke ɗauke da keys.",
+
+                    parse_mode="HTML"
+                )
+
+                return
+
+            # ---------------- REMOVE API ----------------
+
+            elif command == "remove":
+
+                if not values:
+
+                    bot.send_message(
+                        chat_id,
+                        "❌ Ka turo API keys a ƙasa da Remove."
+                    )
+
+                    return
+
+                removed = fimapi_remove_apis(
+                    values
+                )
+
+                fimapi_delete_admin_message(
+                    message
+                )
+
+                bot.send_message(
+                    chat_id,
+
+                    "🗑️ <b>API REMOVE COMPLETED</b>\n\n"
+                    f"An cire API guda {removed}.",
+
+                    parse_mode="HTML"
+                )
+
+                return
+
+            # ---------------- LIST API ----------------
+
+            elif command == "list api":
+
+                fimapi_list_apis(
+                    chat_id
+                )
+
+                return
+
+            # ---------------- REMOVE ALL ----------------
+
+            elif command == "remove all":
+
+                removed = fimapi_remove_all_apis()
+
+                bot.send_message(
+                    chat_id,
+
+                    "🗑️ <b>REMOVE ALL COMPLETED</b>\n\n"
+                    f"An goge API guda {removed}.\n\n"
+                    "Database ɗin API yanzu babu komai.",
+
+                    parse_mode="HTML"
+                )
+
+                return
+
+            # ---------------- UNKNOWN API COMMAND ----------------
+
+            else:
+
+                bot.send_message(
+                    chat_id,
+
+                    "❌ <b>BA A GANE UMARNIN BA</b>\n\n"
+                    "API commands:\n\n"
+                    "Add\n"
+                    "Remove\n"
+                    "List API\n"
+                    "Remove All",
+
+                    parse_mode="HTML"
+                )
+
+                return
+
+        # ====================================================
+        # FILM SESSION
+        # ====================================================
+
+        elif mode == "FILM":
+
+            # ---------------- ADD FILM ----------------
+
+            if command == "add name":
+
+                if not values:
+
+                    bot.send_message(
+                        chat_id,
+                        "❌ Ka turo sunayen fina-finai a ƙasa da Add name."
+                    )
+
+                    return
+
+                added, duplicates = fimapi_add_movies(
+                    values,
+                    admin_id
+                )
+
+                bot.send_message(
+                    chat_id,
+
+                    "✅ <b>FILM ADD COMPLETED</b>\n\n"
+                    f"An ƙara: {added}\n"
+                    f"Duplicates: {duplicates}",
+
+                    parse_mode="HTML"
+                )
+
+                return
+
+            # ---------------- REMOVE FILM ----------------
+
+            elif command == "remove name":
+
+                if not values:
+
+                    bot.send_message(
+                        chat_id,
+                        "❌ Ka turo sunayen fina-finai a ƙasa da Remove name."
+                    )
+
+                    return
+
+                removed = fimapi_remove_movies(
+                    values
+                )
+
+                bot.send_message(
+                    chat_id,
+
+                    "🗑️ <b>FILM REMOVE COMPLETED</b>\n\n"
+                    f"An cire fim guda {removed}.",
+
+                    parse_mode="HTML"
+                )
+
+                return
+
+            # ---------------- LIST FILMS ----------------
+
+            elif command == "list name":
+
+                fimapi_list_movies(
+                    chat_id
+                )
+
+                return
+
+            # ---------------- UNKNOWN FILM COMMAND ----------------
+
+            else:
+
+                bot.send_message(
+                    chat_id,
+
+                    "❌ <b>BA A GANE UMARNIN BA</b>\n\n"
+                    "Film commands:\n\n"
+                    "Add name\n"
+                    "Remove name\n"
+                    "List name",
+
+                    parse_mode="HTML"
+                )
+
+                return
+
+        # ====================================================
+        # INVALID SESSION
+        # ====================================================
+
+        else:
+
+            fimapi_close_session(
+                admin_id
+            )
+
+            return
+
+    except Exception as error:
+
+        FIMAPI_LOGGER.exception(
+            "FIMAPI ADMIN SYSTEM ERROR"
+        )
+
+        # Do not include submitted API keys in error messages.
+        bot.send_message(
+            chat_id,
+
+            "🔴 <b>DATABASE ERROR</b>\n\n"
+            "An samu matsala wajen aiwatar da umarni.\n"
+            "Duba server logs domin cikakken bayani.",
+
+            parse_mode="HTML"
+        )
+
+
+# ============================================================
+# END OF BOT 2 ADMIN API & FILM MANAGEMENT SYSTEM
+# ============================================================
+
 
 
 # ============================================================
