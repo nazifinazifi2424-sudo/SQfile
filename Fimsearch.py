@@ -324,8 +324,6 @@ print("✅ ALL CHAT DATABASE TABLES CREATED SUCCESSFULLY")
 # BOT 2 — MOVIE IDENTIFICATION ONLY
 # ============================================================
 
-G_BOT = -1005674598680
-
 CLIP_CHANNEL_VIDEO = -1004449824546  # Original video group; configured directly in code
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 API_ID_RAW = os.getenv("API_ID", "").strip()
@@ -497,7 +495,7 @@ from telebot.types import InputMediaPhoto
 BOT2_WORKER_ID = "CLIP_BOT_2"
 CLIP_TASK_TYPE = "movie_identification"
 
-BOT2_POLL_SECONDS = 3
+BOT2_POLL_SECONDS = 5
 BOT2_MAX_VIDEO_SIZE = 50 * 1024 * 1024
 BOT2_MAX_DOWNLOAD_SECONDS = 3600
 BOT2_FRAME_COUNT = 10
@@ -1879,14 +1877,14 @@ def clip2_gemini_candidate_score(candidate):
     return score
 
 
-def _clip2_gemini_identify_one_api(frame_paths, task_id, user_name, user_id, monitor_id, api_key, api_number, boxoffice_prompt):
-    """Try models until 3 VALID answers are received; API errors do not count.
-
-    Model 1 may be accepted on its own only when it is complete and strongly
-    confident. Otherwise obtain a second valid answer. Matching movie titles
-    are merged field-by-field and accepted; different titles require a third
-    valid answer. The third valid answer is the tie-breaker, not the third API
-    attempt. All failed/busy/incomplete model attempts are skipped and logged.
+def _clip2_gemini_identify_one_api(
+    frame_paths, task_id, user_name, user_id, monitor_id,
+    api_key, api_number, recommended_movies, candidates, pass_number
+):
+    """
+    Run one COMPLETE pass through every configured model for one API.
+    Candidates are shared across passes and API keys for this task.
+    Returns a DB-ready answer only when the existing acceptance checks agree.
     """
     if not api_key:
         raise RuntimeError("DATABASE_API_KEY_EMPTY")
@@ -1951,19 +1949,20 @@ DALILIN SHEKARA: ...
 DALILIN JARUMI: ...
 TABBACI: ...%
 """
-    combined_tasks = (
-        "TASK 1 — BOX OFFICE COMPARISON (DO NOT USE THE IMAGES FOR THIS TASK):\n"
-        + boxoffice_prompt
-        + "\nUse reliable worldwide lifetime box-office gross figures. "
-          "Choose only from the supplied database list; do not invent titles or figures. "
-          "Return these exact lines: BOX_OFFICE_WINNER: [film title and year]; "
-          "BOX_OFFICE_GROSS: [worldwide gross or Unknown]; "
-          "BOX_OFFICE_REASON: [brief reason].\n\n"
-        "TASK 2 — MOVIE IDENTIFICATION: Now inspect all 10 attached frames and follow "
-        "the original Hausa movie-identification prompt and verification rules below. "
-        "Keep the movie-identification fields exactly as requested.\n\n"
-    )
-    parts = [{"text": combined_tasks + prompt + "\n\n" + verification_rules}]
+
+    optional_reference = ""
+    if recommended_movies:
+        optional_reference = (
+            "\n\nJERIN FINA-FINAN DA ADMIN YA BA DA SHAWARA (REFERENCE KAWAI):\n"
+            + "\n".join(f"- {name}" for name in recommended_movies)
+            + "\n\nWannan jerin shawara ne kawai. Ka duba ko fim ɗin da hotuna suka nuna "
+              "yana cikinsa, amma kada ka tilasta amsa daga wannan jerin. Kada ka bari "
+              "jerin ya rinjayi bincikenka. Idan fim ɗin babu a jerin, ka gano ainihin "
+              "fim ɗin daga hotuna kamar yadda aka umurce ka. Idan jerin babu, yi amfani "
+              "da ainihin prompt da hotuna kawai."
+        )
+
+    parts = [{"text": prompt + optional_reference + "\n\n" + verification_rules}]
     for frame_path in frame_paths:
         with open(frame_path, "rb") as image_file:
             raw = image_file.read()
@@ -1979,14 +1978,12 @@ TABBACI: ...%
         "generationConfig": {"temperature": 0.0, "maxOutputTokens": 1100}
     }
     failures = []
-    candidates = []                 # Only valid, parseable model answers count.
-    attempted_models = 0            # API attempts; deliberately NOT capped at 3.
+    attempted_models = 0
     model_locks = _BOT2_MODEL_LOCKS
     if not model_locks:
         model_locks.update({name: threading.Lock() for name in GEMINI_MODELS})
 
     def admin_gem(stage, details):
-        # Dedicated Gemini admin receives both normal progress and all errors.
         clip2_gemini_admin_send(
             f"GEMINI DEBUG | {stage}\nTask: {task_id}\nUser: {user_id}\n{details}",
             append=True
@@ -2003,8 +2000,6 @@ TABBACI: ...%
         return ka == kb or difflib.SequenceMatcher(None, ka, kb).ratio() >= 0.84
 
     def merge_matching_answers(items):
-        # Same film title: fill missing year/actor using the best available
-        # non-empty field from the agreeing models; never mix different titles.
         ranked = sorted(items, key=clip2_gemini_candidate_score, reverse=True)
         merged = dict(ranked[0])
         for field in ("year", "actor"):
@@ -2017,24 +2012,24 @@ TABBACI: ...%
         return merged
 
     admin_gem(
-        "START",
-        f"API #{api_number} | Frames=10 | Models configured={len(GEMINI_MODELS)} | "
-        "Maximum VALID answers=3 (not maximum API attempts). "
-        "Any error/empty/incomplete response is skipped and the next model is tried."
+        "FULL MODEL PASS STARTED",
+        f"API #{api_number} | Pass {pass_number}/2 | "
+        f"Za a gwada duk models {len(GEMINI_MODELS)} a jere. "
+        f"Candidates da aka riƙe daga baya: {len(candidates)}."
     )
 
-    for model_name in GEMINI_MODELS:
-        if len(candidates) >= 3:
-            break
+    # Do not stop merely because three answers have been received. A result is
+    # accepted only by the existing strong single-answer rule or title agreement.
+    for model_index, model_name in enumerate(GEMINI_MODELS, start=1):
         model_lock = model_locks.setdefault(model_name, threading.Lock())
-        if not model_lock.acquire(blocking=False):
-            failure = f"{model_name}: MODEL_BUSY_SKIPPED"
-            failures.append(failure)
-            admin_gem("MODEL SKIPPED - BUSY", failure)
-            continue
-
+        model_lock.acquire()
         attempted_models += 1
-        admin_gem("MODEL ATTEMPT", f"Attempt #{attempted_models}: {model_name}; valid answers so far={len(candidates)}/3")
+        admin_gem(
+            "MODEL ATTEMPT",
+            f"API #{api_number} | Pass {pass_number}/2 | "
+            f"Model {model_index}/{len(GEMINI_MODELS)}: {model_name} | "
+            f"Valid candidates={len(candidates)}"
+        )
         try:
             request_body = json.loads(json.dumps(body))
             url = (
@@ -2042,175 +2037,138 @@ TABBACI: ...%
                 + model_name + ":generateContent"
             )
             started = time.time()
-            try:
-                response = requests.post(
-                    url,
-                    headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
-                    json=request_body,
-                    timeout=(20, 240)
-                )
-                elapsed = time.time() - started
-                if response.status_code != 200:
-                    try:
-                        err_data = response.json()
-                        detail = err_data.get("error", {}).get("message", response.text[:900])
-                    except Exception:
-                        detail = response.text[:900]
-                    category = clip2_gemini_error_category(response.status_code, detail)
-                    retry_after_header = response.headers.get("Retry-After") or response.headers.get("retry-after")
-                    retry_after_note = (
-                        f" Retry-After: {retry_after_header}"
-                        if retry_after_header else ""
-                    )
-                    failure = f"{model_name}: HTTP {response.status_code} [{category}]: {detail}{retry_after_note}"
-                    failures.append(failure)
-                    admin_gem("MODEL ERROR - SKIPPING", f"Model: {model_name}\nHTTP: {response.status_code}\nCategory: {category}\n{detail[:1300]}\nValid answers do not increase.")
-                    continue
+            response = requests.post(
+                url,
+                headers={
+                    "Content-Type": "application/json",
+                    "x-goog-api-key": api_key
+                },
+                json=request_body,
+                timeout=(20, 240)
+            )
+            elapsed = time.time() - started
 
-                data = response.json()
-                response_candidates = data.get("candidates") or []
-                if not response_candidates:
-                    reason = data.get("promptFeedback", {}).get("blockReason", "NO_CANDIDATES")
-                    failure = f"{model_name}: {reason}"
-                    failures.append(failure)
-                    admin_gem("MODEL NO CANDIDATE - SKIPPING", failure)
-                    continue
-
-                candidate_obj = response_candidates[0]
-                finish_reason = str(candidate_obj.get("finishReason", "UNKNOWN")).upper()
-                if finish_reason in ("SAFETY", "RECITATION", "BLOCKLIST"):
-                    failure = f"{model_name}: {finish_reason}"
-                    failures.append(failure)
-                    admin_gem("MODEL BLOCKED - SKIPPING", failure)
-                    continue
-
-                response_parts = candidate_obj.get("content", {}).get("parts", [])
-                answer = "\n".join(part.get("text", "") for part in response_parts if part.get("text")).strip()
-                if answer:
-                    bo_match = re.search(
-                        r"BOX_OFFICE_WINNER\s*:\s*(.+?)(?:\n|$)", answer, re.I
-                    )
-                    if not bo_match:
-                        failure = f"{model_name}: BOX_OFFICE_RESULT_MISSING"
-                        failures.append(failure)
-                        admin_gem("MODEL MISSING BOX OFFICE ANSWER - SKIPPING", failure)
-                        continue
-                    _BOT2_BOX_OFFICE_RESULTS[str(task_id)] = {
-                        "answer": answer,
-                        "winner": bo_match.group(1).strip(),
-                        "api_number": api_number,
-                    }
-
-                if not answer:
-                    failure = f"{model_name}: EMPTY_RESPONSE"
-                    failures.append(failure)
-                    admin_gem("MODEL EMPTY ANSWER - SKIPPING", failure)
-                    continue
-
-                parsed = clip2_gemini_parse_candidate(answer)
-                # A valid candidate must identify a movie title. Year/actor may
-                # be missing; the next agreeing model can fill those fields.
-                if not parsed.get("title"):
-                    failure = f"{model_name}: INVALID_OR_MISSING_MOVIE_TITLE"
-                    failures.append(failure)
-                    admin_gem("MODEL INVALID ANSWER - SKIPPING", f"{failure}\nRaw: {answer[:1100]}")
-                    continue
-
-                parsed["model"] = model_name
-                parsed["elapsed"] = elapsed
-                candidates.append(parsed)
-                answer_no = len(candidates)
+            if response.status_code != 200:
+                try:
+                    err_data = response.json()
+                    detail = err_data.get("error", {}).get("message", response.text[:900])
+                except Exception:
+                    detail = response.text[:900]
+                category = clip2_gemini_error_category(response.status_code, detail)
+                failure = f"{model_name}: HTTP {response.status_code} [{category}]: {detail}"
+                failures.append(failure)
                 admin_gem(
-                    f"VALID ANSWER {answer_no}/3",
-                    f"Model: {model_name}\nTitle: {parsed['title']}\nYear: {parsed.get('year') or 'MISSING'}\n"
-                    f"Actor: {parsed.get('actor') or 'MISSING'}\nConfidence: {parsed.get('confidence', 0)}%\n"
-                    f"Time: {elapsed:.1f}s\nRaw: {answer[:900]}"
+                    "MODEL ERROR - NEXT MODEL",
+                    f"Model {model_index}/{len(GEMINI_MODELS)}: {model_name}\n"
+                    f"HTTP: {response.status_code}\nCategory: {category}\n{detail[:900]}"
+                )
+                continue
+
+            data = response.json()
+            response_candidates = data.get("candidates") or []
+            if not response_candidates:
+                reason = data.get("promptFeedback", {}).get("blockReason", "NO_CANDIDATES")
+                failures.append(f"{model_name}: {reason}")
+                admin_gem("MODEL NO CANDIDATE - NEXT MODEL", f"{model_name}: {reason}")
+                continue
+
+            candidate_obj = response_candidates[0]
+            finish_reason = str(candidate_obj.get("finishReason", "UNKNOWN")).upper()
+            if finish_reason in ("SAFETY", "RECITATION", "BLOCKLIST"):
+                failures.append(f"{model_name}: {finish_reason}")
+                admin_gem("MODEL BLOCKED - NEXT MODEL", f"{model_name}: {finish_reason}")
+                continue
+
+            response_parts = candidate_obj.get("content", {}).get("parts", [])
+            answer = "\n".join(
+                part.get("text", "") for part in response_parts if part.get("text")
+            ).strip()
+            if not answer:
+                failures.append(f"{model_name}: EMPTY_RESPONSE")
+                admin_gem("MODEL EMPTY - NEXT MODEL", model_name)
+                continue
+
+            parsed = clip2_gemini_parse_candidate(answer)
+            if not parsed.get("title"):
+                failures.append(f"{model_name}: INVALID_OR_MISSING_MOVIE_TITLE")
+                admin_gem(
+                    "MODEL INVALID ANSWER - NEXT MODEL",
+                    f"{model_name}\nRaw: {answer[:900]}"
+                )
+                continue
+
+            parsed["model"] = model_name
+            parsed["elapsed"] = elapsed
+            parsed["api_number"] = api_number
+            parsed["pass_number"] = pass_number
+            candidates.append(parsed)
+
+            admin_gem(
+                "VALID CANDIDATE RECEIVED",
+                f"Model: {model_name}\nTitle: {parsed['title']}\n"
+                f"Year: {parsed.get('year') or 'MISSING'}\n"
+                f"Actor: {parsed.get('actor') or 'MISSING'}\n"
+                f"Confidence: {parsed.get('confidence', 0)}%\n"
+                f"Total retained candidates: {len(candidates)}"
+            )
+
+            # Preserve the existing Model-1 strong-answer acceptance rule.
+            if (
+                model_index == 1
+                and not candidates[:-1]
+                and parsed.get("year")
+                and parsed.get("actor")
+                and parsed.get("confidence", 0) >= 85
+            ):
+                admin_gem(
+                    "MODEL 1 ACCEPTED",
+                    "Model 1 ya bayar da cikakkiyar amsa mai confidence >=85%."
+                )
+                return (
+                    parsed["title"], parsed["year"], parsed["actor"],
+                    parsed["model"]
                 )
 
-                # Model 1 can finish immediately only when its answer is complete
-                # and meets the existing strong-confidence threshold.
-                if answer_no == 1:
-                    complete = bool(parsed.get("year") and parsed.get("actor"))
-                    if complete and parsed.get("confidence", 0) >= 85:
-                        admin_gem("MODEL 1 ACCEPTED", "Model 1 has a complete answer and confidence >=85%. No second model is needed.")
-                        return parsed["title"], parsed["year"], parsed["actor"], model_name
-                    admin_gem("MODEL 1 NEEDS CONFIRMATION", "Answer is not yet strong/complete. Continue through remaining models until another VALID answer is received.")
-                    continue
-
-                # Model 2 valid answer: if the movie title matches Model 1,
-                # combine missing fields and stop; otherwise seek a third VALID answer.
-                if answer_no == 2:
-                    first, second = candidates[0], candidates[1]
-                    if titles_match(first["title"], second["title"]):
-                        winner = merge_matching_answers(candidates[:2])
-                        admin_gem(
-                            "MODEL 1 + MODEL 2 SAME MOVIE - ACCEPTED",
-                            f"Titles match: {first['title']} / {second['title']}\n"
-                            f"Merged result: {winner['title']} | {winner.get('year') or 'Ba a tabbatar ba'} | {winner.get('actor') or 'Ba a tabbatar ba'}\n"
-                            "No third model required."
-                        )
-                        return winner["title"], winner.get("year", ""), winner.get("actor", ""), winner["model"]
+            # Any two independent valid answers agreeing on the title are enough.
+            for previous in candidates[:-1]:
+                if titles_match(previous["title"], parsed["title"]):
+                    winner = merge_matching_answers([previous, parsed])
                     admin_gem(
-                        "MODEL 1 + MODEL 2 DIFFERENT MOVIES",
-                        f"Model 1: {first['title']} | {first.get('year') or '?'} | {first.get('actor') or '?'}\n"
-                        f"Model 2: {second['title']} | {second.get('year') or '?'} | {second.get('actor') or '?'}\n"
-                        "Titles differ. Continue trying models until a THIRD VALID answer is obtained; errors do not count."
+                        "TWO MODELS AGREE - ACCEPTED",
+                        f"{previous['model']} + {model_name}\n"
+                        f"Chosen: {winner['title']} | {winner.get('year') or '?'} | "
+                        f"{winner.get('actor') or '?'}"
                     )
-                    continue
-
-                # Third VALID answer is the tie-breaker. A matching title gives
-                # a 2-of-3 agreement; if all differ, rank only valid answers.
-                if answer_no == 3:
-                    first, second, third = candidates
-                    if titles_match(first["title"], third["title"]):
-                        agreeing = [first, third]
-                        decision = "Model 1 + Model 3 title agreement"
-                    elif titles_match(second["title"], third["title"]):
-                        agreeing = [second, third]
-                        decision = "Model 2 + Model 3 title agreement"
-                    else:
-                        # No two titles agree: Model 3 is the final independent
-                        # adjudicator, rather than counting failed models or
-                        # letting API errors influence the decision.
-                        agreeing = [third]
-                        decision = "All three valid titles differ; Model 3 is the final adjudicator"
-                    winner = merge_matching_answers(agreeing) if len(agreeing) >= 2 and titles_match(agreeing[0]["title"], agreeing[1]["title"]) else agreeing[0]
-                    report = "\n".join(
-                        f"{i+1}. {item['model']}: {item['title']} | {item.get('year') or '?'} | "
-                        f"{item.get('actor') or '?'} | confidence={item.get('confidence', 0)}%"
-                        for i, item in enumerate(candidates)
+                    return (
+                        winner["title"], winner.get("year", ""),
+                        winner.get("actor", ""), winner["model"]
                     )
-                    admin_gem("MODEL 3 FINAL DECISION", f"{decision}\nChosen: {winner['title']} | {winner.get('year') or '?'} | {winner.get('actor') or '?'}\n\n{report}")
-                    return winner["title"], winner.get("year", ""), winner.get("actor", ""), winner["model"]
 
-            except requests.exceptions.RequestException as error:
-                category = clip2_gemini_error_category(error=error)
-                failure = f"{model_name}: {category}: {error}"
-                failures.append(failure)
-                admin_gem("NETWORK/API ERROR - SKIPPING", f"Model: {model_name}\n{category}: {str(error)[:1200]}\nValid answers do not increase.")
-            except Exception as error:
-                category = clip2_gemini_error_category(error=error)
-                failure = f"{model_name}: {category}: {error}"
-                failures.append(failure)
-                admin_gem("MODEL ERROR - SKIPPING", f"Model: {model_name}\n{category}: {str(error)[:1200]}\nValid answers do not increase.")
+        except requests.exceptions.RequestException as error:
+            category = clip2_gemini_error_category(error=error)
+            failures.append(f"{model_name}: {category}: {error}")
+            admin_gem(
+                "NETWORK/API ERROR - NEXT MODEL",
+                f"Model: {model_name}\n{category}: {str(error)[:900]}"
+            )
+        except Exception as error:
+            category = clip2_gemini_error_category(error=error)
+            failures.append(f"{model_name}: {category}: {error}")
+            admin_gem(
+                "MODEL ERROR - NEXT MODEL",
+                f"Model: {model_name}\n{category}: {str(error)[:900]}"
+            )
         finally:
             model_lock.release()
 
-    # If the list was exhausted before a third valid answer could be obtained,
-    # do not pretend an error response is a candidate or invent consensus.
-    if len(candidates) == 2 and titles_match(candidates[0]["title"], candidates[1]["title"]):
-        winner = merge_matching_answers(candidates)
-        admin_gem("MODEL LIST EXHAUSTED - TWO ANSWERS AGREE", f"All configured models were tried. Both valid answers identify {winner['title']}; merged the available fields.")
-        return winner["title"], winner.get("year", ""), winner.get("actor", ""), winner["model"]
-
     final_failures = "\n".join(failures[-14:]) or "No valid Gemini response was received."
     admin_gem(
-        "MODEL LIST EXHAUSTED - NO SAFE FINAL ANSWER",
-        f"Models configured: {len(GEMINI_MODELS)}\nAPI attempts: {attempted_models}\n"
-        f"Valid answers: {len(candidates)}/3\nFailures/skips:\n{final_failures[:2300]}"
+        "ALL MODELS IN THIS PASS TESTED",
+        f"Pass {pass_number}/2 complete. Models attempted: {attempted_models}/"
+        f"{len(GEMINI_MODELS)}.\nCandidates retained: {len(candidates)}.\n"
+        f"Errors:\n{final_failures[:1800]}"
     )
-    raise RuntimeError("ALL_GEMINI_MODELS_FAILED_OR_NO_VALID_CONSENSUS:\n" + final_failures)
-
+    return None
 
 
 # ============================================================
@@ -2218,7 +2176,6 @@ TABBACI: ...%
 # Uses ONLY existing apis / box_office_movies columns.
 # ============================================================
 
-_BOT2_BOX_OFFICE_RESULTS = {}
 _BOT2_API_CHECKER_STARTED = False
 
 
@@ -2338,34 +2295,8 @@ def clip2_start_api_reactivation_checker():
     ).start()
 
 
-def clip2_send_box_office_result(task_id):
-    result = _BOT2_BOX_OFFICE_RESULTS.pop(str(task_id), None)
-    if not result:
-        return False
-    group_id = globals().get("G_BOT")
-    if not group_id:
-        clip2_gemini_admin_send(
-            "BOX OFFICE ANSWER READY, amma ba a aika ba: G_BOT bai kasance a code ba tukuna.\n"
-            + result.get("winner", "")
-        )
-        return False
-    answer = result.get("answer", "")
-    match = re.search(
-        r"(BOX_OFFICE_WINNER\s*:.*?(?:\nBOX_OFFICE_GROSS\s*:.*)?(?:\nBOX_OFFICE_REASON\s*:.*)?)(?:\n|$)",
-        answer, re.I | re.S
-    )
-    message = (
-        "🏆 BOX OFFICE RESULT\n"
-        "━━━━━━━━━━━━━━━━━━━━\n"
-        + (match.group(1).strip() if match else result.get("winner", ""))
-        + f"\n\nTask: {task_id}\nAPI: #{result.get('api_number')}"
-    )
-    try:
-        bot.send_message(int(group_id), message, parse_mode=None)
-        return True
-    except Exception:
-        BOT2_LOGGER.exception("BOX OFFICE RESULT SEND FAILED")
-        return False
+class Bot2AllApisExhausted(RuntimeError):
+    """All currently enabled API keys completed two full model passes without a DB-ready answer."""
 
 
 def clip2_gemini_identify(frame_paths, task_id, user_name, user_id, monitor_id):
@@ -2374,56 +2305,139 @@ def clip2_gemini_identify(frame_paths, task_id, user_name, user_id, monitor_id):
 
     api_rows = clip2_get_enabled_apis()
     if not api_rows:
-        raise RuntimeError("NO_ENABLED_API_KEYS_IN_APIS_TABLE")
+        raise Bot2AllApisExhausted("NO_ENABLED_API_KEYS_IN_APIS_TABLE")
 
-    movie_rows = clip2_get_box_office_movies()
-    if not movie_rows:
-        raise RuntimeError("BOX_OFFICE_MOVIES_TABLE_EMPTY")
+    # Admin movie list is an optional hint only. An empty table must not stop
+    # identification and must not alter the original identification prompt.
+    recommended_movies = clip2_get_box_office_movies()
 
-    boxoffice_prompt = (
-        "The following movie titles and release years were read from the box_office_movies "
-        "database table. Compare their worldwide lifetime box-office earnings and identify "
-        "the highest-grossing title among this list only:\n"
-        + "\n".join(f"- {name}" for name in movie_rows)
-    )
-
+    candidates = []
     last_error = None
     for api_number, (api_id, api_name, api_key) in enumerate(api_rows, start=1):
         api_label = api_name or f"API {api_number}"
-        _BOT2_BOX_OFFICE_RESULTS.pop(str(task_id), None)
         clip2_touch_api(api_id)
+        clip2_gemini_admin_send(
+            f"API #{api_number} ({api_label}) STARTED. "
+            f"Candidates retained from earlier API(s): {len(candidates)}."
+        )
 
-        for round_number in (1, 2):
-            # Each pass starts with a fresh candidate set inside the model routine.
+        for pass_number in (1, 2):
             try:
                 result = _clip2_gemini_identify_one_api(
-                    frame_paths, task_id, user_name, user_id, monitor_id,
-                    api_key, api_number, boxoffice_prompt
+                    frame_paths=frame_paths,
+                    task_id=task_id,
+                    user_name=user_name,
+                    user_id=user_id,
+                    monitor_id=monitor_id,
+                    api_key=api_key,
+                    api_number=api_number,
+                    recommended_movies=recommended_movies,
+                    candidates=candidates,
+                    pass_number=pass_number
                 )
-                clip2_send_box_office_result(task_id)
-                clip2_gemini_admin_send(
-                    f"API #{api_number} ({api_label}) completed task in pass {round_number}."
-                )
-                return result
+                if result:
+                    clip2_gemini_admin_send(
+                        f"API #{api_number} ({api_label}) ya kammala task "
+                        f"a pass {pass_number}/2."
+                    )
+                    return result
             except Exception as error:
+                # Local frame/read/database errors are not proof that this API
+                # key is exhausted; propagate them to the existing technical path.
                 last_error = error
-                clip2_gemini_admin_send(
-                    f"API #{api_number} ({api_label}) | PASS {round_number}/2 FAILED\n"
-                    f"{str(error)[:1800]}"
-                )
+                raise
 
-        # Only after two complete model-list passes failed is this API disabled.
-        clip2_set_api_off(api_id, f"Two complete model passes failed: {last_error}")
-        clip2_gemini_admin_send(
-            f"API #{api_number} ({api_label}) an mayar da shi OFF bayan passes biyu "
-            "na dukkan Gemini models sun kasa kammala aikin."
+        # API is disabled only after both complete 14-model passes have ended
+        # without an acceptable answer.
+        reason = (
+            f"Two complete passes of {len(GEMINI_MODELS)} models each "
+            f"failed to produce an acceptable movie identification. "
+            f"Retained candidates={len(candidates)}."
         )
-        _BOT2_BOX_OFFICE_RESULTS.pop(str(task_id), None)
+        clip2_set_api_off(api_id, reason)
+        clip2_gemini_admin_send(
+            f"API #{api_number} ({api_label}) an koma OFF. "
+            f"An gwada duk models {len(GEMINI_MODELS)} sau biyu; "
+            "ba a samu amsar da za a rubuta a DB ba."
+        )
 
-    raise RuntimeError(
-        "ALL_DATABASE_APIS_EXHAUSTED_AFTER_TWO_MODEL_PASSES: "
-        + str(last_error or "No valid Gemini result")
+    raise Bot2AllApisExhausted(
+        "ALL_DATABASE_APIS_EXHAUSTED_AFTER_TWO_FULL_MODEL_PASSES: "
+        + str(last_error or "No acceptable movie answer")
     )
+
+
+def clip2_requeue_after_all_apis_exhausted(task_id, user_id, reason):
+    """
+    Return the task to pending and remove Bot 2's saved work state.
+    No new database columns are used; only existing payload keys are removed.
+    """
+    bot2_payload_keys = [
+        "bot2_file_id",
+        "bot2_file_unique_id",
+        "bot2_file_size",
+        "bot2_source_verified",
+        "bot2_verified_user_id",
+        "bot2_verified_chat_id",
+        "bot2_verified_message_id",
+        "download_completed",
+        "downloaded_bytes",
+        "downloaded_at",
+        "downloaded_video_path",
+        "frames_extracted",
+        "frames_extraction_completed",
+        "review_frames_cached",
+        "review_frames_dir",
+        "bot2_artifacts_task_id",
+        "bot2_artifacts_user_id",
+        "bot2_next_retry_at",
+        "bot2_last_technical_error",
+        "bot2_technical_retry_count",
+        "bot2_claim_origin",
+        "bot2_gemini_candidates",
+        "bot2_gemini_partial_answer"
+    ]
+
+    conn = clip2_db()
+    try:
+        cur = conn.cursor()
+        cur.execute("""
+            UPDATE tasks
+            SET status = 'pending',
+                assigned_worker = NULL,
+                error_message = %s,
+                payload = COALESCE(payload, '{}'::jsonb) - %s::text[],
+                lease_until = NULL,
+                heartbeat_at = NULL,
+                updated_at = NOW()
+            WHERE task_id = %s
+              AND user_id = %s
+              AND assigned_worker = %s
+              AND status NOT IN ('completed', 'delivered', 'failed', 'timed_out')
+            RETURNING task_id
+        """, (
+            str(reason)[:2000],
+            bot2_payload_keys,
+            task_id,
+            user_id,
+            clip2_current_worker_id()
+        ))
+        updated = cur.fetchone()
+        if updated:
+            cur.execute("""
+                UPDATE workers
+                SET current_task_id = NULL,
+                    last_heartbeat = NOW(),
+                    updated_at = NOW()
+                WHERE worker_id = %s
+            """, (clip2_current_worker_id(),))
+        conn.commit()
+        return bool(updated)
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 
 def bot2_pyro_run_async(coroutine, timeout=180):
@@ -3567,6 +3581,46 @@ def clip2_process_one_task(
         # Completed task: immediately free the cached JPEG frames from Render.
         clip2_delete_review_frames(task_id)
 
+    except Bot2AllApisExhausted as error:
+
+        BOT2_LOGGER.warning(
+            "BOT2 ALL APIS EXHAUSTED; TASK PARKED PENDING task=%s user=%s",
+            task_id,
+            user_id
+        )
+
+        # Delete every local artifact before making the task claimable again.
+        # This prevents another worker from seeing PENDING while stale frames/video
+        # are still present and mistakenly resuming the previous attempt.
+        clip2_delete_review_frames(task_id)
+
+        try:
+            requeued = clip2_requeue_after_all_apis_exhausted(
+                task_id,
+                user_id,
+                str(error)
+            )
+        except Exception:
+            requeued = False
+            BOT2_LOGGER.exception("FAILED TO PARK TASK AFTER ALL APIS EXHAUSTED")
+
+        if requeued:
+            clip2_admin_send(
+                "⏸️ BOT 2 — DUK API SUN KARE\n"
+                "━━━━━━━━━━━━━━━━━━━━\n"
+                f"Task: {task_id}\nUser: {user_id}\n"
+                "An mayar da task zuwa PENDING.\n"
+                "An share video cache, frames da sauran temporary files.\n"
+                "Bot zai jira API; idan an ƙara API ko an dawo da OFF zuwa ON, "
+                "za a sake fara task daga farko."
+            )
+        else:
+            clip2_admin_send(
+                "⚠️ BOT 2 — BA A SAMU DAMAR MAYAR DA TASK PENDING BA\n"
+                f"Task: {task_id}\nUser: {user_id}\n"
+                "Duba database logs."
+            )
+
     except Exception as error:
 
         BOT2_LOGGER.exception(
@@ -3695,6 +3749,12 @@ def bot2_clip_database_poller(worker_id):
             if _BOT2_TASK_LOCKS[worker_id].locked():
                 _BOT2_STOP.wait(0.5)
                 continue
+
+            # Do not claim or repeatedly fail pending tasks while every API is OFF.
+            if not clip2_get_enabled_apis():
+                _BOT2_STOP.wait(5)
+                continue
+
             row = clip2_get_next_task()
             if not row:
                 _BOT2_STOP.wait(BOT2_POLL_SECONDS)
@@ -3735,8 +3795,8 @@ def clip2_startup():
         # 1. CONFIGURATION
         # ----------------------------------------------------
 
-        if not clip2_get_enabled_apis():
-            raise RuntimeError("NO_ENABLED_API_KEYS_IN_APIS_TABLE")
+        # Bot 2 may start with no enabled Gemini API keys. Workers remain idle
+        # and check every five seconds until an API is added or reactivated.
 
         if not GEMINI_MODELS:
 
@@ -3898,14 +3958,14 @@ def clip2_startup():
             f"Gemini models: {len(GEMINI_MODELS)}\n"
             "Task concurrency: 3\n"
             "Gemini concurrency: 1 per model\n"
-            "Gemini valid-answer limit: 3 (API attempts can use all configured models)\n"
+            "Gemini models per pass: all configured models; two full passes per API\n"
             "Full video download: ENABLED\n"
             "Admin frame preview: ENABLED\n"
             "Admin stage debugging: ENABLED\n"
             "Database result: ENABLED\n"
             "User/task isolation: ENABLED\n"
             "━━━━━━━━━━━━━━━━━━━━\n"
-            "Bot 2 yana jiran pending task."
+            "Bot 2 yana jiran pending task da API mai aiki."
         )
 
         BOT2_LOGGER.info(
