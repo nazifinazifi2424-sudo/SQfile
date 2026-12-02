@@ -1642,95 +1642,6 @@ def clip2_mark_for_review(task_id, user_id, error):
 # ============================================================
 
 
-# ==========================================
-# TEMPORARY MODEL ADD COMMAND
-# ADMIN ONLY — /model
-# ==========================================
-
-BOT2_WAITING_MODEL = set()
-
-
-@bot.message_handler(commands=["model"])
-def bot2_model_command(message):
-
-    if message.chat.type != "private":
-        return
-
-    if not ADMIN_ID or message.from_user.id != int(ADMIN_ID):
-        return
-
-    BOT2_WAITING_MODEL.add(message.from_user.id)
-
-    bot.reply_to(
-        message,
-        "🤖 Aiko sunan Gemini model ɗin da kake son ƙarawa."
-    )
-
-
-@bot.message_handler(
-    func=lambda m: (
-        m.chat.type == "private"
-        and m.from_user
-        and m.from_user.id in BOT2_WAITING_MODEL
-        and m.text
-        and not m.text.startswith("/")
-    ),
-    content_types=["text"]
-)
-def bot2_receive_model(message):
-
-    if not ADMIN_ID or message.from_user.id != int(ADMIN_ID):
-        return
-
-    model_name = message.text.strip()
-
-    if not model_name or len(model_name) > 150:
-        bot.reply_to(message, "❌ Sunan model bai dace ba.")
-        return
-
-    conn = None
-
-    try:
-        conn = get_all_chat_db_conn()
-        cur = conn.cursor()
-
-        cur.execute("""
-            INSERT INTO models (model_name)
-            VALUES (%s)
-            ON CONFLICT (model_name) DO NOTHING
-            RETURNING id
-        """, (model_name,))
-
-        result = cur.fetchone()
-        conn.commit()
-
-        BOT2_WAITING_MODEL.discard(message.from_user.id)
-
-        if result:
-            bot.reply_to(
-                message,
-                f"✅ An ƙara model cikin DB:\n\n"
-                f"`{model_name}`",
-                parse_mode="Markdown"
-            )
-        else:
-            bot.reply_to(
-                message,
-                f"⚠️ Wannan model yana cikin table tuni:\n\n"
-                f"`{model_name}`",
-                parse_mode="Markdown"
-            )
-
-    except Exception as e:
-        if conn:
-            conn.rollback()
-
-        bot.reply_to(message, f"❌ Kuskure: {str(e)[:500]}")
-
-    finally:
-        if conn:
-            conn.close()
-
 # ============================================================
 # ============================================================
 # END DATABASE SYSTEM
@@ -1739,40 +1650,39 @@ def bot2_receive_model(message):
 # START GEMINI SPACE PART
 # ============================================================
 
-# ALL 14 ORIGINAL MODELS — PRESERVED
+# GEMINI MODELS — LOADED ONLY FROM THE DATABASE
+# Admin can add/remove any number of models without editing this code.
 # ============================================================
 
-GEMINI_MODELS = [
-    "gemini-3.8-flash",
-    "gemini-3.7-flash",
-    "gemini-3.6-flash",
-    "gemini-3.5-flash",
-    "gemini-3.5-flash-lite",
-    "gemini-3.1-flash-lite",
-    "gemini-3.1-pro-preview",
-    "gemini-3-flash-preview",
-    "gemini-2.5-pro",
-    "gemini-2.5-flash",
-    "gemini-2.5-flash-lite",
-    "gemma-4-31b-it",
-    "gemma-4-26b-a4b-it",
-    "gemma-4-26b-a4b-it",
-    "gemini-omni-1.1-flash"
-]
+GEMINI_MODELS = []
 
-_custom_models = os.getenv(
-    "MOVIE_AI_MODELS", ""
-).strip()
 
-if _custom_models:
-    # Preserve all original models; append optional extra models.
-    GEMINI_MODELS.extend(
-        x.strip()
-        for x in _custom_models.split(",")
-        if x.strip()
-    )
+def clip2_load_models():
+    """Reload all model names from PostgreSQL in admin insertion order."""
+    global GEMINI_MODELS
 
-GEMINI_MODELS = list(dict.fromkeys(GEMINI_MODELS))
+    conn = clip2_db()
+    try:
+        cur = conn.cursor()
+        cur.execute("""
+            SELECT model_name
+            FROM models
+            ORDER BY id ASC
+        """)
+        loaded = [
+            str(row[0]).strip()
+            for row in cur.fetchall()
+            if row and row[0] and str(row[0]).strip()
+        ]
+    finally:
+        conn.close()
+
+    GEMINI_MODELS = list(dict.fromkeys(loaded))
+
+    for model_name in GEMINI_MODELS:
+        _BOT2_MODEL_LOCKS.setdefault(model_name, threading.Lock())
+
+    return list(GEMINI_MODELS)
 
 
 # ============================================================
@@ -3833,6 +3743,8 @@ def clip2_startup():
         # 1. CONFIGURATION
         # ----------------------------------------------------
 
+        clip2_load_models()
+
         # Bot 2 may start with no enabled Gemini API keys. Workers remain idle
         # and check every five seconds until an API is added or reactivated.
 
@@ -4321,6 +4233,21 @@ def fimapi_create_tables():
             WHERE status = 'OFF'
         """)
 
+        # ---------------- GEMINI MODELS TABLE ----------------
+
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS models (
+                id BIGSERIAL PRIMARY KEY,
+                model_name TEXT NOT NULL UNIQUE,
+                created_at TIMESTAMPTZ DEFAULT NOW()
+            )
+        """)
+
+        cur.execute("""
+            CREATE INDEX IF NOT EXISTS idx_models_id
+            ON models (id)
+        """)
+
         # ---------------- FILM TABLE ----------------
 
         cur.execute("""
@@ -4408,6 +4335,11 @@ def fimapi_main_menu(chat_id):
         types.InlineKeyboardButton(
             "🎬 Filmname",
             callback_data="fimapi_film"
+        ),
+
+        types.InlineKeyboardButton(
+            "🤖 Gemini Models",
+            callback_data="fimapi_models"
         )
 
     )
@@ -4425,11 +4357,11 @@ def fimapi_main_menu(chat_id):
 
 
 # ============================================================
-# /fimapi COMMAND
+# /start COMMAND
 # ============================================================
 
 @bot.message_handler(
-    commands=["fimapi"],
+    commands=["start"],
     func=lambda message: (
         message.chat.type == "private"
         and message.from_user is not None
@@ -4457,7 +4389,8 @@ def fimapi_start(message):
 @bot.callback_query_handler(
     func=lambda call: call.data in (
         "fimapi_api",
-        "fimapi_film"
+        "fimapi_film",
+        "fimapi_models"
     )
 )
 def fimapi_callback(call):
@@ -4484,7 +4417,7 @@ def fimapi_callback(call):
 
         bot.answer_callback_query(
             call.id,
-            "Session ya ƙare. Ka sake fara /fimapi."
+            "Session ya ƙare. Ka sake fara /start."
         )
 
         return
@@ -4519,7 +4452,7 @@ def fimapi_callback(call):
             "za a soke session."
         )
 
-    else:
+    elif call.data == "fimapi_film":
 
         fimapi_set_session(
             call.from_user.id,
@@ -4543,6 +4476,27 @@ def fimapi_callback(call):
 
             "⏱️ Idan an yi shiru na minti ɗaya "
             "za a soke session."
+        )
+
+    else:
+
+        fimapi_set_session(
+            call.from_user.id,
+            "MODEL"
+        )
+
+        text = (
+            "🤖 <b>GEMINI MODEL MANAGEMENT</b>\n\n"
+            "<b>ADD MODEL</b>\n"
+            "Add model\n"
+            "gemini-3.8-flash\n"
+            "gemini-2.5-flash\n\n"
+            "<b>REMOVE MODEL</b>\n"
+            "Remove model\n"
+            "gemini-3.8-flash\n\n"
+            "<b>LIST MODELS</b>\n"
+            "List model\n\n"
+            "⏱️ Idan an yi shiru na minti ɗaya za a soke session."
         )
 
     bot.answer_callback_query(
@@ -4772,6 +4726,86 @@ def fimapi_remove_all_apis():
 
 
 # ============================================================
+# MODELS — ADD / REMOVE / LIST
+# ============================================================
+
+def fimapi_add_models(model_names):
+    conn = get_all_chat_db_conn()
+    added = 0
+    duplicates = 0
+    try:
+        cur = conn.cursor()
+        for model_name in model_names:
+            model_name = model_name.strip()
+            if not model_name:
+                continue
+            cur.execute("""
+                INSERT INTO models (model_name)
+                VALUES (%s)
+                ON CONFLICT (model_name) DO NOTHING
+                RETURNING id
+            """, (model_name,))
+            if cur.fetchone():
+                added += 1
+            else:
+                duplicates += 1
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+    clip2_load_models()
+    return added, duplicates
+
+
+def fimapi_remove_models(model_names):
+    conn = get_all_chat_db_conn()
+    removed = 0
+    try:
+        cur = conn.cursor()
+        for model_name in model_names:
+            model_name = model_name.strip()
+            if not model_name:
+                continue
+            cur.execute("""
+                DELETE FROM models
+                WHERE LOWER(TRIM(model_name)) = LOWER(TRIM(%s))
+            """, (model_name,))
+            removed += cur.rowcount
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+    clip2_load_models()
+    return removed
+
+
+def fimapi_list_models(chat_id):
+    conn = get_all_chat_db_conn()
+    try:
+        cur = conn.cursor()
+        cur.execute("""
+            SELECT id, model_name
+            FROM models
+            ORDER BY id ASC
+        """)
+        rows = cur.fetchall()
+    finally:
+        conn.close()
+
+    fimapi_send_chunks(
+        chat_id,
+        f"🤖 GEMINI MODEL LIST | TOTAL: {len(rows)}",
+        [f"{model_id}. {model_name}" for model_id, model_name in rows]
+    )
+
+
+# ============================================================
 # FILM — ADD
 # ============================================================
 
@@ -4938,7 +4972,7 @@ def fimapi_list_movies(chat_id):
 
         and not (
             message.text or ""
-        ).strip().lower().startswith("/fimapi")
+        ).strip().lower().startswith("/start")
     )
 )
 def fimapi_session_handler(message):
@@ -5225,6 +5259,71 @@ def fimapi_session_handler(message):
                     parse_mode="HTML"
                 )
 
+                return
+
+        # ====================================================
+        # GEMINI MODEL SESSION
+        # ====================================================
+
+        elif mode == "MODEL":
+
+            if command == "add model":
+
+                if not values:
+                    bot.send_message(
+                        chat_id,
+                        "❌ Ka turo model names a ƙasa da Add model."
+                    )
+                    return
+
+                added, duplicates = fimapi_add_models(values)
+
+                bot.send_message(
+                    chat_id,
+                    "✅ <b>MODEL ADD COMPLETED</b>\n\n"
+                    f"An ƙara: {added}\n"
+                    f"Duplicates: {duplicates}\n"
+                    f"Models yanzu: {len(GEMINI_MODELS)}",
+                    parse_mode="HTML"
+                )
+                return
+
+            elif command == "remove model":
+
+                if not values:
+                    bot.send_message(
+                        chat_id,
+                        "❌ Ka turo model names a ƙasa da Remove model."
+                    )
+                    return
+
+                removed = fimapi_remove_models(values)
+
+                bot.send_message(
+                    chat_id,
+                    "🗑️ <b>MODEL REMOVE COMPLETED</b>\n\n"
+                    f"An cire model guda {removed}.\n"
+                    f"Models da suka rage: {len(GEMINI_MODELS)}",
+                    parse_mode="HTML"
+                )
+                return
+
+            elif command == "list model":
+
+                fimapi_list_models(chat_id)
+                return
+
+            else:
+
+                bot.send_message(
+                    chat_id,
+                    "❌ <b>BA A GANE UMARNIN BA</b>\n\n"
+                    "Model commands:\n\n"
+                    "Add model\n"
+                    "Remove model\n"
+                    "List model",
+                    parse_mode="HTML"
+                )
                 return
 
         # ====================================================
