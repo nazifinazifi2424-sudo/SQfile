@@ -463,7 +463,7 @@ def bot2_group_message_handler(message):
 # ALL 14 ORIGINAL GEMINI MODELS PRESERVED
 # FULL VIDEO DOWNLOAD — MAX 50 MB
 # EXACTLY 10 FRAMES
-# SEND ALL 10 FRAMES TO ADMIN FOR VERIFICATION
+# NEVER SEND EXTRACTED FRAMES TO ADMIN
 # LIVE ADMIN DEBUG AT EVERY STAGE
 # BOT 2 OWN PYROGRAM CLIENT — FETCH ORIGINAL GROUP VIDEO
 # DATABASE RESULT — USER/TASK ISOLATION
@@ -513,7 +513,7 @@ GEMINI_API_KEY = os.getenv(
 ).strip()
 
 # Send all 10 extracted images to admin.
-BOT2_SEND_FRAMES_TO_ADMIN = True
+BOT2_SEND_FRAMES_TO_ADMIN = False
 
 # Send download progress updates to admin.
 BOT2_DOWNLOAD_PROGRESS_INTERVAL = 10
@@ -674,41 +674,76 @@ _BOT2_GEMINI_DEBUG_LOCK = threading.RLock()
 
 
 def clip2_gemini_admin_send(message, append=False):
-    """Send or edit one task-scoped Gemini debug message for ADMIN_GEMI."""
-    try:
-        if not ADMIN_GEMI:
-            BOT2_LOGGER.error("ADMIN_GEMI_NOT_CONFIGURED | %s", str(message)[:1500])
-            return None
-        text = str(message)
-        task_match = re.search(r"Task:\s*([0-9a-fA-F-]{8,})", text)
-        task_key = task_match.group(1) if task_match else None
-        if append and task_key:
-            with _BOT2_GEMINI_DEBUG_LOCK:
-                state = _BOT2_GEMINI_DEBUG_MESSAGES.get(task_key)
-                if state:
-                    combined = (state["text"] + "\n" + text).strip()
-                    combined = combined[-3900:]
-                    try:
-                        bot.edit_message_text(
-                            combined,
-                            chat_id=int(ADMIN_GEMI),
-                            message_id=state["message_id"],
-                            parse_mode=None
-                        )
-                        state["text"] = combined
-                        return state["message_id"]
-                    except Exception:
-                        BOT2_LOGGER.exception("ADMIN_GEMI_DEBUG_EDIT_FAILED")
-                sent = bot.send_message(int(ADMIN_GEMI), text[-3900:], parse_mode=None)
-                _BOT2_GEMINI_DEBUG_MESSAGES[task_key] = {
-                    "message_id": sent.message_id,
-                    "text": text[-3900:]
-                }
-                return sent
-        return bot.send_message(int(ADMIN_GEMI), text[:3900], parse_mode=None)
-    except Exception:
-        BOT2_LOGGER.exception("ADMIN_GEMI_SEND_FAILED")
-        return None
+    """Legacy verbose Gemini diagnostics are logged, never sent as separate messages."""
+    BOT2_LOGGER.info("GEMINI_DIAGNOSTIC_SUPPRESSED | %s", str(message)[:1200])
+    return None
+
+
+def clip2_gemini_task_status(task_id, api_number, pass_number=None,
+                             model_index=None, model_name=None, status=None,
+                             api_started=False, task_complete=False,
+                             api_off=False):
+    """One compact, editable Gemini status message per task."""
+    task_key = str(task_id)
+    with _BOT2_GEMINI_DEBUG_LOCK:
+        state = _BOT2_GEMINI_DEBUG_MESSAGES.get(task_key)
+        if state is None:
+            state = {"message_id": None, "apis": {}, "text": ""}
+            _BOT2_GEMINI_DEBUG_MESSAGES[task_key] = state
+        item = state["apis"].setdefault(
+            int(api_number), {"rounds": {1: {}, 2: {}}, "complete": False, "off": False}
+        )
+        if api_started:
+            item["rounds"] = {1: {}, 2: {}}
+            item["complete"] = False
+            item["off"] = False
+        if model_index is not None and pass_number in (1, 2):
+            item["rounds"][int(pass_number)][int(model_index)] = (
+                f"{model_name} {status or '❓'}"
+            )
+        if task_complete:
+            item["complete"] = True
+        if api_off:
+            item["off"] = True
+
+        rows = []
+        for number in sorted(state["apis"]):
+            api = state["apis"][number]
+            rows.append(f"API {number}" + (" ❌" if api["off"] else " ✅"))
+            round1 = api["rounds"][1]
+            round2 = api["rounds"][2]
+            for idx in sorted(round1):
+                rows.append(f"{idx}: {round1[idx]}")
+            if round2:
+                rows.append("Round 2")
+                for idx in sorted(round2):
+                    previous = round1.get(idx)
+                    second = round2[idx]
+                    if previous:
+                        previous_status = previous.split(" ", 1)[1] if " " in previous else previous
+                        second_status = second.split(" ", 1)[1] if " " in second else second
+                        rows.append(f"{idx}: {previous_status} + {second_status}")
+                    else:
+                        rows.append(f"{idx}: {second}")
+            if api["complete"]:
+                rows.append(f"API {number} Task Complete ✅🎊")
+            elif api["off"]:
+                rows.append(f"API {number} OFF")
+        text = "\n".join(rows)[:3900]
+        state["text"] = text
+        try:
+            if state["message_id"]:
+                bot.edit_message_text(
+                    text, chat_id=int(ADMIN_GEMI),
+                    message_id=state["message_id"], parse_mode=None
+                )
+            elif ADMIN_GEMI:
+                sent = bot.send_message(int(ADMIN_GEMI), text, parse_mode=None)
+                state["message_id"] = sent.message_id
+        except Exception:
+            BOT2_LOGGER.exception("GEMINI_SINGLE_STATUS_MESSAGE_UPDATE_FAILED")
+        return state.get("message_id")
+
 
 
 def clip2_admin_edit(message_id, message):
@@ -1984,9 +2019,12 @@ TABBACI: ...%
         model_locks.update({name: threading.Lock() for name in GEMINI_MODELS})
 
     def admin_gem(stage, details):
-        clip2_gemini_admin_send(
-            f"GEMINI DEBUG | {stage}\nTask: {task_id}\nUser: {user_id}\n{details}",
-            append=True
+        BOT2_LOGGER.info("GEMINI_STAGE | task=%s | %s | %s",
+                         task_id, stage, str(details)[:500])
+
+    def admin_model_result(model_index, model_name, pass_no, status):
+        clip2_gemini_task_status(
+            task_id, api_number, pass_no, model_index, model_name, status
         )
 
     def title_key(value):
@@ -2057,11 +2095,17 @@ TABBACI: ...%
                 category = clip2_gemini_error_category(response.status_code, detail)
                 failure = f"{model_name}: HTTP {response.status_code} [{category}]: {detail}"
                 failures.append(failure)
-                admin_gem(
-                    "MODEL ERROR - NEXT MODEL",
-                    f"Model {model_index}/{len(GEMINI_MODELS)}: {model_name}\n"
-                    f"HTTP: {response.status_code}\nCategory: {category}\n{detail[:900]}"
-                )
+                status_map = {
+                    "GOOGLE_SERVER_OVERLOAD_OR_CONGESTION": "❌ Cunkoso 😔",
+                    "QUOTA_OR_RATE_LIMIT": "🚫 An cinye limit 😓",
+                    "NETWORK_TIMEOUT": "⏳ Timeout",
+                    "MODEL_UNAVAILABLE_OR_REMOVED": "⚠️ Model babu shi",
+                    "BAD_REQUEST_OR_UNSUPPORTED_MODEL": "⚠️ Unsupported",
+                    "API_KEY_OR_PERMISSION_ERROR": "🔑❌ API permission",
+                    "NETWORK_CONNECTION_ERROR": "🌐❌ Network",
+                }
+                admin_model_result(model_index, model_name, pass_number,
+                                    status_map.get(category, "❓ Sauran error"))
                 continue
 
             data = response.json()
@@ -2069,14 +2113,14 @@ TABBACI: ...%
             if not response_candidates:
                 reason = data.get("promptFeedback", {}).get("blockReason", "NO_CANDIDATES")
                 failures.append(f"{model_name}: {reason}")
-                admin_gem("MODEL NO CANDIDATE - NEXT MODEL", f"{model_name}: {reason}")
+                admin_model_result(model_index, model_name, pass_number, "🛑 An hana amsa")
                 continue
 
             candidate_obj = response_candidates[0]
             finish_reason = str(candidate_obj.get("finishReason", "UNKNOWN")).upper()
             if finish_reason in ("SAFETY", "RECITATION", "BLOCKLIST"):
                 failures.append(f"{model_name}: {finish_reason}")
-                admin_gem("MODEL BLOCKED - NEXT MODEL", f"{model_name}: {finish_reason}")
+                admin_model_result(model_index, model_name, pass_number, "🛑 Safety block")
                 continue
 
             response_parts = candidate_obj.get("content", {}).get("parts", [])
@@ -2085,16 +2129,13 @@ TABBACI: ...%
             ).strip()
             if not answer:
                 failures.append(f"{model_name}: EMPTY_RESPONSE")
-                admin_gem("MODEL EMPTY - NEXT MODEL", model_name)
+                admin_model_result(model_index, model_name, pass_number, "📝❌ Babu amsa")
                 continue
 
             parsed = clip2_gemini_parse_candidate(answer)
             if not parsed.get("title"):
                 failures.append(f"{model_name}: INVALID_OR_MISSING_MOVIE_TITLE")
-                admin_gem(
-                    "MODEL INVALID ANSWER - NEXT MODEL",
-                    f"{model_name}\nRaw: {answer[:900]}"
-                )
+                admin_model_result(model_index, model_name, pass_number, "📝❌ Amsa mara inganci")
                 continue
 
             parsed["model"] = model_name
@@ -2103,14 +2144,7 @@ TABBACI: ...%
             parsed["pass_number"] = pass_number
             candidates.append(parsed)
 
-            admin_gem(
-                "VALID CANDIDATE RECEIVED",
-                f"Model: {model_name}\nTitle: {parsed['title']}\n"
-                f"Year: {parsed.get('year') or 'MISSING'}\n"
-                f"Actor: {parsed.get('actor') or 'MISSING'}\n"
-                f"Confidence: {parsed.get('confidence', 0)}%\n"
-                f"Total retained candidates: {len(candidates)}"
-            )
+            admin_model_result(model_index, model_name, pass_number, "🟡 Amsa ta zo")
 
             # Preserve the existing Model-1 strong-answer acceptance rule.
             if (
@@ -2120,10 +2154,8 @@ TABBACI: ...%
                 and parsed.get("actor")
                 and parsed.get("confidence", 0) >= 85
             ):
-                admin_gem(
-                    "MODEL 1 ACCEPTED",
-                    "Model 1 ya bayar da cikakkiyar amsa mai confidence >=85%."
-                )
+                admin_model_result(model_index, model_name, pass_number, "✅ Yayi aiki 🎊")
+                clip2_gemini_task_status(task_id, api_number, task_complete=True)
                 return (
                     parsed["title"], parsed["year"], parsed["actor"],
                     parsed["model"]
@@ -2133,12 +2165,8 @@ TABBACI: ...%
             for previous in candidates[:-1]:
                 if titles_match(previous["title"], parsed["title"]):
                     winner = merge_matching_answers([previous, parsed])
-                    admin_gem(
-                        "TWO MODELS AGREE - ACCEPTED",
-                        f"{previous['model']} + {model_name}\n"
-                        f"Chosen: {winner['title']} | {winner.get('year') or '?'} | "
-                        f"{winner.get('actor') or '?'}"
-                    )
+                    admin_model_result(model_index, model_name, pass_number, "✅ Yayi aiki 🎊")
+                    clip2_gemini_task_status(task_id, api_number, task_complete=True)
                     return (
                         winner["title"], winner.get("year", ""),
                         winner.get("actor", ""), winner["model"]
@@ -2147,17 +2175,16 @@ TABBACI: ...%
         except requests.exceptions.RequestException as error:
             category = clip2_gemini_error_category(error=error)
             failures.append(f"{model_name}: {category}: {error}")
-            admin_gem(
-                "NETWORK/API ERROR - NEXT MODEL",
-                f"Model: {model_name}\n{category}: {str(error)[:900]}"
-            )
+            status_map = {
+                "NETWORK_TIMEOUT": "⏳ Timeout",
+                "NETWORK_CONNECTION_ERROR": "🌐❌ Network",
+            }
+            admin_model_result(model_index, model_name, pass_number,
+                               status_map.get(category, "❓ Sauran error"))
         except Exception as error:
             category = clip2_gemini_error_category(error=error)
             failures.append(f"{model_name}: {category}: {error}")
-            admin_gem(
-                "MODEL ERROR - NEXT MODEL",
-                f"Model: {model_name}\n{category}: {str(error)[:900]}"
-            )
+            admin_model_result(model_index, model_name, pass_number, "❓ Sauran error")
         finally:
             model_lock.release()
 
@@ -2316,10 +2343,7 @@ def clip2_gemini_identify(frame_paths, task_id, user_name, user_id, monitor_id):
     for api_number, (api_id, api_name, api_key) in enumerate(api_rows, start=1):
         api_label = api_name or f"API {api_number}"
         clip2_touch_api(api_id)
-        clip2_gemini_admin_send(
-            f"API #{api_number} ({api_label}) STARTED. "
-            f"Candidates retained from earlier API(s): {len(candidates)}."
-        )
+        clip2_gemini_task_status(task_id, api_number, api_started=True)
 
         for pass_number in (1, 2):
             try:
@@ -2336,10 +2360,7 @@ def clip2_gemini_identify(frame_paths, task_id, user_name, user_id, monitor_id):
                     pass_number=pass_number
                 )
                 if result:
-                    clip2_gemini_admin_send(
-                        f"API #{api_number} ({api_label}) ya kammala task "
-                        f"a pass {pass_number}/2."
-                    )
+                    clip2_gemini_task_status(task_id, api_number, task_complete=True)
                     return result
             except Exception as error:
                 # Local frame/read/database errors are not proof that this API
@@ -2355,11 +2376,7 @@ def clip2_gemini_identify(frame_paths, task_id, user_name, user_id, monitor_id):
             f"Retained candidates={len(candidates)}."
         )
         clip2_set_api_off(api_id, reason)
-        clip2_gemini_admin_send(
-            f"API #{api_number} ({api_label}) an koma OFF. "
-            f"An gwada duk models {len(GEMINI_MODELS)} sau biyu; "
-            "ba a samu amsar da za a rubuta a DB ba."
-        )
+        clip2_gemini_task_status(task_id, api_number, api_off=True)
 
     raise Bot2AllApisExhausted(
         "ALL_DATABASE_APIS_EXHAUSTED_AFTER_TWO_FULL_MODEL_PASSES: "
@@ -2963,83 +2980,14 @@ def clip2_extract_frames(
 
 
 # ============================================================
-# SEND 10 FRAMES TO ADMIN FOR VISUAL VERIFICATION
+# FRAME ADMIN PREVIEW DISABLED
 # ============================================================
 
 def clip2_send_frames_to_admin(
-    frame_paths,
-    task_id,
-    user_name,
-    user_id,
-    monitor_id
+    frame_paths, task_id, user_name, user_id, monitor_id
 ):
-
-    if not BOT2_SEND_FRAMES_TO_ADMIN:
-        return
-
-    if len(frame_paths) != BOT2_FRAME_COUNT:
-
-        raise RuntimeError(
-            "ADMIN_FRAME_PREVIEW_REQUIRES_10_FRAMES"
-        )
-
-    clip2_admin_debug(
-        task_id,
-        user_name,
-        user_id,
-        "ADMIN FRAME PREVIEW",
-        "📤 Ana aika hotuna 10 zuwa Admin domin duba abin da Gemini zai gani.",
-        monitor_id
-    )
-
-    # Telegram media groups allow up to 10 media items.
-    media_group = []
-
-    opened_files = []
-
-    try:
-
-        for index, path in enumerate(frame_paths):
-
-            file_obj = open(path, "rb")
-            opened_files.append(file_obj)
-
-            media_group.append(
-                InputMediaPhoto(
-                    media=file_obj,
-                    caption=(
-                        f"Frame {index + 1}/10 | "
-                        f"Task {task_id}"
-                    ) if index == 0 else None
-                )
-            )
-
-        bot.send_media_group(
-            chat_id=int(ADMIN_ID),
-            media=media_group
-        )
-
-    finally:
-
-        for file_obj in opened_files:
-
-            try:
-                file_obj.close()
-            except Exception:
-                pass
-
-    clip2_admin_debug(
-        task_id,
-        user_name,
-        user_id,
-        "ADMIN RECEIVED 10 FRAMES",
-        (
-            "✅ An aika hotuna 10 zuwa Admin.\n"
-            "📌 Waɗannan su ne hotunan da aka cire daga video.\n"
-            "🧠 Mataki na gaba: Gemini identification."
-        ),
-        monitor_id
-    )
+    # Frames are retained for Gemini processing only; never sent to admin.
+    return None
 
 
 # ============================================================
@@ -3427,28 +3375,9 @@ def clip2_process_one_task(
                 task_id,
                 user_id
             )
-            preview_notice = (
-                "⚠️ BOT 2 — ADMIN FRAME PREVIEW FAILED; SKIPPED\\n"
-                "━━━━━━━━━━━━━━━━━━━━\\n"
-                f"👤 User: {user_name}\\n"
-                f"🆔 User ID: {user_id}\\n"
-                f"🧾 Task ID: {task_id}\\n"
-                f"📍 Stage: ADMIN FRAME PREVIEW\\n"
-                f"🔍 Error category: {clip2_classify_error(preview_error)}\\n"
-                f"❌ Error: {str(preview_error)[:1500]}\\n"
-                "➡️ Ana ci gaba da Gemini identification.\\n"
-                "━━━━━━━━━━━━━━━━━━━━"
-            )
-            if monitor_id:
-                clip2_admin_edit(monitor_id, preview_notice)
-            else:
-                clip2_admin_send(preview_notice)
-            clip2_gemini_admin_send(
-                "BOT 2 ADMIN FRAME PREVIEW FAILED — SKIPPED\\n"
-                f"Task: {task_id}\\nUser: {user_id}\\n"
-                f"Category: {clip2_classify_error(preview_error)}\\n"
-                f"Error: {str(preview_error)[:1500]}\\n"
-                "Gemini identification will continue."
+            BOT2_LOGGER.info(
+                "ADMIN FRAME PREVIEW DISABLED; CONTINUING task=%s",
+                task_id
             )
 
         # ----------------------------------------------------
