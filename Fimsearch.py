@@ -790,6 +790,27 @@ def clip2_admin_edit(message_id, message):
         return False
 
 
+def clip2_image_download_trace(task_id, user_name, user_id, stage, details, status="INFO"):
+    """Send image-routing/download diagnostics directly to ADMIN_ID without editing task logic."""
+    try:
+        message = (
+            f"{'🔴' if status == 'ERROR' else '🟡' if status == 'WARN' else '🔵'} "
+            f"BOT 2 IMAGE TRACE — {status}\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            f"User: {user_name}\n"
+            f"User ID: {user_id}\n"
+            f"Task ID: {task_id}\n"
+            f"Worker: {clip2_current_worker_id()}\n"
+            f"Stage: {stage}\n\n"
+            f"{str(details)[:2600]}\n"
+            "━━━━━━━━━━━━━━━━━━━━"
+        )
+        BOT2_LOGGER.info("IMAGE_TRACE | task=%s user=%s stage=%s | %s", task_id, user_id, stage, str(details).replace("\n", " | ")[:1800])
+        clip2_admin_send(message)
+    except Exception:
+        BOT2_LOGGER.exception("IMAGE TRACE REPORT FAILED task=%s stage=%s", task_id, stage)
+
+
 def clip2_admin_debug(
     task_id,
     user_name,
@@ -2700,8 +2721,33 @@ Shedar biya na kudi'''
 def clip2_process_image_task(task_id, user_id, payload, pyro_message,
                              chat_id, message_id, user_name, monitor_id):
     'Process exactly one Telegram image through the existing Pyrogram/Gemini stack.'
-    media, mime_type, image_size = clip2_verify_image(
-        pyro_message, chat_id, message_id, payload
+    clip2_image_download_trace(
+        task_id, user_name, user_id, "IMAGE VERIFICATION START",
+        f"Ana tabbatar da cewa saƙon hoto ne. chat_id={chat_id}; message_id={message_id}."
+    )
+    try:
+        media, mime_type, image_size = clip2_verify_image(
+            pyro_message, chat_id, message_id, payload
+        )
+    except Exception as verify_error:
+        clip2_image_download_trace(
+            task_id, user_name, user_id, "IMAGE VERIFICATION FAILED",
+            f"Exception type: {type(verify_error).__name__}\n"
+            f"Exception: {str(verify_error)[:1400]}\n"
+            f"Message object: {type(pyro_message).__name__ if pyro_message is not None else 'None'}\n"
+            f"Has photo: {bool(getattr(pyro_message, 'photo', None)) if pyro_message else False}\n"
+            f"Has document: {bool(getattr(pyro_message, 'document', None)) if pyro_message else False}\n"
+            "An kasa tabbatar da hoton kafin download ya fara.",
+            status="ERROR"
+        )
+        raise
+    clip2_image_download_trace(
+        task_id, user_name, user_id, "IMAGE VERIFIED — READY TO DOWNLOAD",
+        f"MIME type: {mime_type}\nFile size: {image_size} bytes ({clip2_size(image_size)})\n"
+        f"Download limit: {BOT2_MAX_IMAGE_SIZE} bytes ({clip2_size(BOT2_MAX_IMAGE_SIZE)})\n"
+        f"File ID present: {bool(getattr(media, 'file_id', None))}\n"
+        f"File unique ID present: {bool(getattr(media, 'file_unique_id', None))}\n"
+        f"Telegram media class: {type(media).__name__}"
     )
     clip2_save_payload(task_id, user_id, {
         "bot2_media_type": "image", "bot2_file_id": media.file_id,
@@ -2722,17 +2768,100 @@ def clip2_process_image_task(task_id, user_id, payload, pyro_message,
             pass
         clip2_admin_debug(task_id, user_name, user_id, "IMAGE DOWNLOAD START",
                           "Ana sauke hoto guda daya ta Bot 2 Pyrogram engine da yake amfani da shi wajen video.", monitor_id)
-        downloaded = bot2_pyro_run_async(
-            bot2_pyro_download(pyro_message, partial_path, None, None),
-            timeout=BOT2_MAX_DOWNLOAD_SECONDS
+        clip2_image_download_trace(
+            task_id, user_name, user_id, "IMAGE DOWNLOAD STARTED",
+            f"Pyrogram download_media zai sauke message media yanzu.\n"
+            f"Temporary path: {partial_path}\n"
+            f"Expected image path: {image_path}\n"
+            f"Image size from Telegram metadata: {image_size} bytes\n"
+            f"Configured timeout: {BOT2_MAX_DOWNLOAD_SECONDS} seconds\n"
+            f"Configured image limit: {BOT2_MAX_IMAGE_SIZE} bytes"
+        )
+        download_started_at = time.time()
+        try:
+            downloaded = bot2_pyro_run_async(
+                bot2_pyro_download(pyro_message, partial_path, None, None),
+                timeout=BOT2_MAX_DOWNLOAD_SECONDS
+            )
+        except Exception as download_error:
+            elapsed = time.time() - download_started_at
+            partial_exists = os.path.isfile(partial_path)
+            partial_size = os.path.getsize(partial_path) if partial_exists else 0
+            error_name = type(download_error).__name__
+            error_text = str(download_error)
+            error_upper = error_text.upper()
+            if "FLOOD" in error_upper or "WAIT" in error_upper:
+                likely_cause = "Telegram flood-wait/rate-limit ko download rate restriction na Telegram/Pyrogram."
+            elif "TIMEOUT" in error_upper or "TIMED OUT" in error_upper:
+                likely_cause = "Download ya Pyrogram operation ya wuce timeout."
+            elif "FILE_REFERENCE" in error_upper:
+                likely_cause = "Telegram file reference ya ƙare ko ya zama invalid; a sake samo fresh message/file reference."
+            elif "FILE_PART" in error_upper or "FILE_TOO" in error_upper or "LIMIT" in error_upper:
+                likely_cause = "Akwai yiwuwar Telegram file-size/part/limit restriction."
+            elif "MESSAGE" in error_upper or "PEER" in error_upper or "CHAT" in error_upper:
+                likely_cause = "Akwai yiwuwar matsalar samun Telegram message/chat/permission."
+            else:
+                likely_cause = "Ba a tantance takamaiman dalili daga sunan error ba; cikakken exception yana ƙasa."
+            clip2_image_download_trace(
+                task_id, user_name, user_id, "IMAGE DOWNLOAD FAILED",
+                f"Exception type: {error_name}\n"
+                f"Exception: {error_text[:1500]}\n"
+                f"Likely category (diagnostic only): {likely_cause}\n"
+                f"Elapsed seconds: {elapsed:.2f}\n"
+                f"Partial file exists: {partial_exists}\n"
+                f"Partial file bytes: {partial_size}\n"
+                f"Telegram metadata size: {image_size} bytes\n"
+                f"Pyrogram client ready: {_BOT2_PYRO_READY.is_set()}\n"
+                "An kasa sauke hoton. Wannan rahoto bai canza retry ko task status ba.",
+                status="ERROR"
+            )
+            raise
+        elapsed = time.time() - download_started_at
+        clip2_image_download_trace(
+            task_id, user_name, user_id, "PYROGRAM DOWNLOAD RETURNED",
+            f"Returned path: {downloaded}\n"
+            f"Elapsed seconds: {elapsed:.2f}\n"
+            f"Path exists: {bool(downloaded and os.path.isfile(downloaded))}\n"
+            f"File bytes: {os.path.getsize(downloaded) if downloaded and os.path.isfile(downloaded) else 0}"
         )
         if not downloaded or not os.path.isfile(downloaded) or os.path.getsize(downloaded) <= 0:
+            clip2_image_download_trace(
+                task_id, user_name, user_id, "IMAGE DOWNLOAD RETURNED EMPTY FILE",
+                f"Pyrogram returned: {downloaded!r}\n"
+                f"Partial path exists: {os.path.isfile(partial_path)}\n"
+                f"Partial bytes: {os.path.getsize(partial_path) if os.path.isfile(partial_path) else 0}\n"
+                "Ba a samu cikakken file mai bytes sama da sifili ba.",
+                status="ERROR"
+            )
             raise RuntimeError("BOT2_PYROGRAM_IMAGE_DOWNLOAD_FAILED")
-        if os.path.getsize(downloaded) > BOT2_MAX_IMAGE_SIZE:
-            raise RuntimeError("IMAGE_EXCEEDS_50MB: " + clip2_size(os.path.getsize(downloaded)))
+        actual_download_size = os.path.getsize(downloaded)
+        if actual_download_size > BOT2_MAX_IMAGE_SIZE:
+            clip2_image_download_trace(
+                task_id, user_name, user_id, "DOWNLOADED IMAGE EXCEEDS LIMIT",
+                f"Downloaded bytes: {actual_download_size}\n"
+                f"Allowed bytes: {BOT2_MAX_IMAGE_SIZE}\n"
+                "An sauke file amma ya wuce iyakar 50MB.",
+                status="ERROR"
+            )
+            raise RuntimeError("IMAGE_EXCEEDS_50MB: " + clip2_size(actual_download_size))
         os.replace(downloaded, image_path)
+        clip2_image_download_trace(
+            task_id, user_name, user_id, "IMAGE DOWNLOAD SUCCESS",
+            f"Final image path: {image_path}\n"
+            f"Downloaded bytes: {actual_download_size}\n"
+            f"Telegram metadata bytes: {image_size}\n"
+            f"Elapsed seconds: {elapsed:.2f}\n"
+            "An sauke hoton cikin nasara kuma an mayar da shi final cache path."
+        )
     if int(payload.get("bot2_artifacts_user_id", user_id)) != user_id:
         raise RuntimeError("PERSISTED_IMAGE_USER_ID_MISMATCH")
+    clip2_image_download_trace(
+        task_id, user_name, user_id, "IMAGE FILE READY FOR GEMINI",
+        f"Image path exists: {os.path.isfile(image_path)}\n"
+        f"Image bytes: {os.path.getsize(image_path) if os.path.isfile(image_path) else 0}\n"
+        f"Image MIME: {mime_type}\n"
+        "Matakin download ya wuce; ana shirya aika hoton zuwa Gemini."
+    )
     clip2_save_payload(task_id, user_id, {
         "bot2_image_download_completed": True,
         "bot2_image_path": image_path,
@@ -3527,6 +3656,13 @@ def clip2_process_one_task(
         ):
             return
 
+        clip2_image_download_trace(
+            task_id, user_name, user_id, "DATABASE TASK CLAIMED",
+            "Bot 2 ya yi nasarar claim task daga tasks table.\n"
+            f"Worker: {worker_id}\n"
+            "Task yanzu yana karkashin wannan worker; atomic claim ya riga ya yi nasara."
+        )
+
         clip2_admin_debug(
             task_id,
             user_name,
@@ -3592,6 +3728,12 @@ def clip2_process_one_task(
         chat_id, message_id = (
             clip2_get_source_ids(payload)
         )
+        clip2_image_download_trace(
+            task_id, user_name, user_id, "SOURCE MESSAGE IDS READ",
+            f"Source chat_id: {chat_id}\nSource message_id: {message_id}\n"
+            f"Expected group: {CLIP_CHANNEL_VIDEO}\n"
+            "Ana shirin samo ainihin saƙon Telegram daga group."
+        )
 
         if int(chat_id) != int(CLIP_CHANNEL_VIDEO):
 
@@ -3624,10 +3766,60 @@ def clip2_process_one_task(
         source_message_for_type = None
         if cached_video_frames or cached_source_video:
             media_kind = "video"
+            clip2_image_download_trace(
+                task_id, user_name, user_id, "MEDIA ROUTING USED VIDEO CACHE",
+                f"Cached frames found: {bool(cached_video_frames)}\n"
+                f"Cached source video found: {bool(cached_source_video)}\n"
+                "Saboda cache ya nuna video, wannan task bai sake zuwa Telegram wajen gano media type ba.",
+                status="WARN"
+            )
         else:
-            source_message_for_type = clip2_get_group_message(chat_id, message_id)
+            clip2_image_download_trace(
+                task_id, user_name, user_id, "TELEGRAM GROUP MESSAGE FETCH START",
+                f"Ana neman saƙo yanzu. chat_id={chat_id}; message_id={message_id}."
+            )
+            try:
+                source_message_for_type = clip2_get_group_message(chat_id, message_id)
+            except Exception as fetch_error:
+                clip2_image_download_trace(
+                    task_id, user_name, user_id, "TELEGRAM GROUP MESSAGE FETCH FAILED",
+                    f"Exception type: {type(fetch_error).__name__}\n"
+                    f"Exception: {str(fetch_error)[:1400]}\n"
+                    f"chat_id={chat_id}; message_id={message_id}\n"
+                    "A nan ne aka kasa samo saƙon daga group; ba a kai ga sauke hoton ba.",
+                    status="ERROR"
+                )
+                raise
+            if source_message_for_type is None:
+                clip2_image_download_trace(
+                    task_id, user_name, user_id, "TELEGRAM MESSAGE RETURNED EMPTY",
+                    f"chat_id={chat_id}; message_id={message_id}; Telegram/Pyrogram bai dawo da message ba.",
+                    status="ERROR"
+                )
+            else:
+                photo_obj = getattr(source_message_for_type, "photo", None)
+                document_obj = getattr(source_message_for_type, "document", None)
+                video_obj = getattr(source_message_for_type, "video", None)
+                doc_mime = getattr(document_obj, "mime_type", None) if document_obj else None
+                clip2_image_download_trace(
+                    task_id, user_name, user_id, "TELEGRAM GROUP MESSAGE FETCHED",
+                    f"Message class: {type(source_message_for_type).__name__}\n"
+                    f"Message chat_id: {getattr(getattr(source_message_for_type, 'chat', None), 'id', None)}\n"
+                    f"Message id: {getattr(source_message_for_type, 'id', None)}\n"
+                    f"Has photo: {bool(photo_obj)}\nHas document: {bool(document_obj)}\n"
+                    f"Document MIME: {doc_mime}\nHas video: {bool(video_obj)}\n"
+                    f"Photo size: {getattr(photo_obj, 'file_size', None) if photo_obj else None}\n"
+                    f"Document size: {getattr(document_obj, 'file_size', None) if document_obj else None}"
+                )
             media_kind = clip2_detect_media_kind(source_message_for_type)
         clip2_save_payload(task_id, user_id, {"bot2_detected_media_type": media_kind})
+        clip2_image_download_trace(
+            task_id, user_name, user_id, "MEDIA TYPE DETECTED",
+            f"Detected media type: {media_kind}\n"
+            f"Cached video frames: {bool(cached_video_frames)}\n"
+            f"Cached source video: {bool(cached_source_video)}\n"
+            "Wannan shi ne reshen da Bot 2 zai bi."
+        )
         if media_kind == "image":
             clip2_admin_debug(
                 task_id, user_name, user_id, "IMAGE TASK DETECTED",
@@ -4347,10 +4539,6 @@ def clip2_startup():
 # ============================================================
 
 
-
-
-
-
 BOT 2 — IMAGE SYSTEM ADD-ON BLOCK
 
 This is the separate image-system code block requested. It is ALREADY integrated
@@ -4709,13 +4897,6 @@ def clip2_process_image_task(task_id, user_id, payload, pyro_message,
                      f"User: {user_name}\nTask: {task_id}\n\n{summary}\n\n"
                      f"Model: {model}\nDatabase: SAVED")
     shutil.rmtree(clip2_review_frames_dir(task_id), ignore_errors=True)
-
-
-
-
-#==========================================
-#END NEW PHOTO SYSTEM
-#==========================================
 
 
 
