@@ -854,6 +854,7 @@ def clip2_classify_error(error):
     if any(x in upper for x in (
         "PYROGRAM",
         "VIDEOCON",
+        "IMAGE_DOWNLOAD",
         "DOWNLOAD",
         "FILE_REFERENCE",
         "FILE_ID"
@@ -1410,7 +1411,10 @@ def clip2_save_result(
     year,
     actor,
     model,
-    frame_count
+    frame_count,
+    dubbing_company=None,
+    media_type="video",
+    result_type="movie_identification"
 ):
 
     conn = clip2_db()
@@ -1430,6 +1434,9 @@ def clip2_save_result(
             "actor": actor,
             "gemini_model": model,
             "frames_extracted": frame_count,
+            "dubbing_company": dubbing_company or "",
+            "media_type": media_type,
+            "result_type": result_type,
             "identified_at": datetime.now(
                 timezone.utc
             ).isoformat()
@@ -1993,6 +2000,18 @@ KARIN UMARNIN TANTANCEWA:
 - Kada ka ƙirƙiri hujja ko ka nuna tabbaci fiye da yadda kake da shi.
 - Muhimmi: Idan ka ga rubutu kamar "AI generated", "AI-generated" ko makamancinsa a kan bidiyon, KA YI IGNORE ɗINSA GABA ƊAYA. Kada ka ɗauka cewa bidiyon AI ne saboda wannan rubutu. Wata manhajar gyaran bidiyo/cutting app na iya manna wannan alama lokacin yanke ko haɗa bidiyo. Wannan rubutun ba hujja ba ne cewa bidiyon ba na gaske ba ne. Ka tantance hotunan da abin da suke nunawa kawai.
 - Kada ka ƙi bidiyon saboda wannan alamar.
+
+ADDITIONAL POSTER AND SCENE CROSS-IDENTIFICATION (ENGLISH):
+- Inspect the upper/top portion of every supplied frame carefully before deciding the movie.
+- If the top portion contains a movie poster, promotional artwork, or a collage of several actors, identify the movie represented by that poster by examining all visible cast members and the poster composition.
+- If it shows only one actor, determine whether it is a poster, promotional image, or an ordinary scene; do not automatically assume it is a poster.
+- Inspect the lower/bottom portion and the remaining frames for actual movie scenes. Compare actors, costumes, locations, vehicles, props, and visual details with the poster.
+- Treat a matching poster and matching scenes as mutually supporting evidence. If they conflict, do not force a match; investigate the scenes independently and report uncertainty when needed.
+- Determine whether the identified movie has already been released, is officially scheduled for a future release, or has an unconfirmed release status. Do not confuse a poster/trailer announcement date with the actual release date.
+- Ignore creator logos, social-media usernames, TikTok branding, editing-app marks, and unrelated watermarks. Do not identify a movie from such branding.
+- Never invent a title, release year, actor, or release status.
+- Keep all original Hausa instructions above unchanged; these English rules are additional instructions only.
+
 - Amsa da waɗannan layukan:
 SUNAN FIM: ...
 SHEKARA: ...
@@ -2401,6 +2420,347 @@ def clip2_gemini_identify(frame_paths, task_id, user_name, user_id, monitor_id):
         "ALL_DATABASE_APIS_EXHAUSTED_AFTER_TWO_FULL_MODEL_PASSES: "
         + str(last_error or "No acceptable movie answer")
     )
+
+
+# ============================================================
+# IMAGE IDENTIFICATION SYSTEM — SAME BOT 2 / SAME PYROGRAM / SAME GEMINI APIS
+# This is an independent media branch; the original video pipeline is unchanged.
+# ============================================================
+
+BOT2_MAX_IMAGE_SIZE = 50 * 1024 * 1024
+BOT2_IMAGE_COMPANIES = [
+    "Algaita", "Sultan", "Yusuf Zamani", "Mega", "C Man Record",
+    "Fikira", "Gwani", "PK Dubstudio", "D Love", "YC2K",
+    "Muhabbat", "Badawa", "Alhussain", "SAY", "Mai Maggi",
+    "Nass Dubstudio"
+]
+
+
+def clip2_detect_media_kind(pyro_message):
+    'Detect Telegram photo/image-document versus the existing video types.'
+    if getattr(pyro_message, "photo", None):
+        return "image"
+    document = getattr(pyro_message, "document", None)
+    if document and str(getattr(document, "mime_type", "") or "").lower().startswith("image/"):
+        return "image"
+    if getattr(pyro_message, "video", None):
+        return "video"
+    if document and str(getattr(document, "mime_type", "") or "").lower().startswith("video/"):
+        return "video"
+    return "unsupported"
+
+
+def clip2_verify_image(pyro_message, chat_id, message_id, payload):
+    if not pyro_message:
+        raise RuntimeError("TELEGRAM_MESSAGE_NOT_FOUND")
+    if int(pyro_message.chat.id) != int(chat_id):
+        raise RuntimeError("TELEGRAM_CHAT_ID_MISMATCH")
+    if int(pyro_message.id) != int(message_id):
+        raise RuntimeError("TELEGRAM_MESSAGE_ID_MISMATCH")
+    media = getattr(pyro_message, "photo", None) or getattr(pyro_message, "document", None)
+    if not media:
+        raise RuntimeError("TELEGRAM_MESSAGE_HAS_NO_IMAGE")
+    mime = (getattr(media, "mime_type", None) or "image/jpeg").lower()
+    if not mime.startswith("image/"):
+        raise RuntimeError("TELEGRAM_DOCUMENT_IS_NOT_IMAGE")
+    size = int(getattr(media, "file_size", 0) or 0)
+    if size <= 0:
+        raise RuntimeError("TELEGRAM_IMAGE_SIZE_UNKNOWN")
+    if size > BOT2_MAX_IMAGE_SIZE:
+        raise RuntimeError("IMAGE_EXCEEDS_50MB: " + clip2_size(size))
+    expected_unique = str(payload.get("file_unique_id") or "")
+    actual_unique = str(getattr(media, "file_unique_id", "") or "")
+    if expected_unique and actual_unique and expected_unique != actual_unique:
+        raise RuntimeError("TELEGRAM_FILE_UNIQUE_ID_MISMATCH")
+    if not getattr(media, "file_id", None):
+        raise RuntimeError("PYROGRAM_FILE_ID_MISSING")
+    return media, mime, size
+
+
+def clip2_image_cache_path(task_id, mime_type="image/jpeg"):
+    extension = ".png" if "png" in str(mime_type).lower() else ".webp" if "webp" in str(mime_type).lower() else ".jpg"
+    return os.path.join(clip2_review_frames_dir(task_id), "source_image" + extension)
+
+
+def clip2_parse_image_answer(answer):
+    'Parse only the compact image-system response agreed with the user.'
+    text = str(answer or "").strip()
+    compact = re.sub(r"[.!*_`\s]+", " ", text).strip().lower()
+    payment_markers = (
+        "shedar biya na kudi", "payment proof", "payment receipt",
+        "image type payment proof", "type payment proof"
+    )
+    if compact in {"shedar biya na kudi", "payment proof", "payment receipt"}:
+        return {
+            "result_type": "payment_proof", "title": "Shedar biya na kudi",
+            "year": "", "actor": "", "company": "", "confidence": 100,
+            "raw": text
+        }
+
+    aliases = {
+        "sunan kamfani": "company", "dubbing company": "company",
+        "company": "company", "sunan fim": "title", "movie title": "title",
+        "title": "title", "shekara": "year", "release year": "year",
+        "year": "year", "babban jarumi": "actor", "lead actor": "actor",
+        "main actor": "actor", "actor": "actor", "tabbaci": "confidence",
+        "confidence": "confidence"
+    }
+    fields = {}
+    for line in text.splitlines():
+        if ":" not in line:
+            continue
+        key, value = line.split(":", 1)
+        field = aliases.get(key.strip().lower().strip("*# "))
+        if field and value.strip():
+            fields[field] = value.strip().strip("*# `")
+    title = fields.get("title", "").strip()
+    year_raw = fields.get("year", "").strip()
+    year_match = re.search(r"\b(19|20)\d{2}\b", year_raw)
+    year = year_match.group(0) if year_match else ""
+    actor = fields.get("actor", "Ban gane ba").strip() or "Ban gane ba"
+    company = fields.get("company", "Babu").strip() or "Babu"
+    company_key = re.sub(r"[^a-z0-9]+", "", company.lower())
+    canonical_company = "Babu"
+    for known_company in BOT2_IMAGE_COMPANIES:
+        known_key = re.sub(r"[^a-z0-9]+", "", known_company.lower())
+        if company_key == known_key or (known_key and known_key in company_key):
+            canonical_company = known_company
+            break
+    company = canonical_company
+    confidence_match = re.search(r"(\d{1,3})", fields.get("confidence", ""))
+    confidence = min(100, int(confidence_match.group(1))) if confidence_match else 0
+    if not title or len(title) > 160:
+        title = "BA A GANE BA"
+    if title.lower() in {"unknown", "unknown movie", "not sure", "uncertain", "ba a tabbatar ba"}:
+        title = "BA A GANE BA"
+    if actor.lower() in {"unknown", "uncertain", "n/a", "none", "ba a tabbatar ba"}:
+        actor = "Ban gane ba"
+    return {
+        "result_type": "movie_identification", "title": title,
+        "year": year, "actor": actor, "company": company,
+        "confidence": confidence, "raw": text
+    }
+
+
+def clip2_image_candidate_key(candidate):
+    norm = lambda value: re.sub(r"[^a-z0-9]+", " ", str(value or "").lower()).strip()
+    return (candidate.get("result_type"), norm(candidate.get("title")),
+            norm(candidate.get("company")))
+
+
+def clip2_gemini_identify_image(image_path, mime_type, task_id, user_name, user_id, monitor_id):
+    'Use the existing database API keys, database models and per-model locks.'
+    if not os.path.isfile(image_path) or os.path.getsize(image_path) <= 0:
+        raise RuntimeError("GEMINI_IMAGE_FILE_MISSING_OR_EMPTY")
+    api_rows = clip2_get_enabled_apis()
+    if not api_rows:
+        raise Bot2AllApisExhausted("NO_ENABLED_API_KEYS_IN_APIS_TABLE")
+
+    company_list = "\n".join("- " + name for name in BOT2_IMAGE_COMPANIES)
+    prompt = f'''You are an expert movie-image identification assistant. Analyze the SINGLE supplied image carefully. It may be a movie poster, a cast collage, a single actor poster/photo, a movie scene/screenshot, a dubbed Hausa movie poster, a social-media screenshot, or a payment receipt.
+
+FIRST classify the image:
+1) PAYMENT PROOF: If it is a bank/payment transaction receipt or payment confirmation, output exactly this one line and nothing else: Shedar biya na kudi
+2) MOVIE IMAGE: If it is a movie poster, movie scene, actor image, or screenshot containing movie imagery, identify the movie and return the four fields below.
+
+NIGERIAN DUBBING COMPANY LOGO RULES:
+The following are the user's Nigerian Hausa dubbing-company names. Match a logo carefully by its actual design, emblem, and readable/abbreviated name; do not classify a foreign film production company/studio logo as one of these Nigerian dubbing companies:
+{company_list}
+
+- If the image clearly carries the logo of one of the listed Nigerian dubbing companies, output that company's name under Sunan Kamfani. Read the movie title printed by that dubbing company and use that localized/dubbed title as Sunan Fim. DO NOT search for, translate into, or return the foreign/original movie title in this case.
+- If the logo belongs to a foreign production company/studio, it is NOT a Nigerian dubbing-company logo. Continue identifying the movie's original title from the poster, actors, scene, and other evidence.
+- If no listed Nigerian dubbing-company logo is present, or the logo cannot confidently be matched to the list, continue identifying the movie's original title. Do not stop at saying the company is unknown.
+- Never guess that a logo is a dubbing company merely because it appears on a poster. The list above is the only list of Nigerian dubbing companies for this task.
+
+MOVIE IDENTIFICATION:
+- For a multi-actor poster, inspect all visible actors, composition, title text, and artwork.
+- For a single-actor image, identify the actor and determine whether it is a poster, promotional image, or movie scene.
+- For a scene/screenshot without a poster, use faces, costumes, setting, props, and known movie scenes to identify the film. Make your best evidence-based attempt even when the image contains limited clues.
+- Read movie titles in Hausa, English, or other visible languages accurately. Do not confuse a social-media username, watermark, creator logo, editing-app logo, or unrelated branding with a movie title.
+- Determine the actual release year. Do not confuse poster/trailer announcement dates or future scheduled dates with the release year. If not verifiable, use BA A GANE BA.
+- Give the best-known lead actor. If you cannot identify the lead actor, use exactly Ban gane ba.
+- Never invent a title, year, actor, or company. If the movie cannot be identified, use BA A GANE BA for the title and year, and Ban gane ba for the actor.
+
+Return ONLY one of these formats, with no explanation:
+
+For a movie image:
+Sunan Kamfani: [one exact listed company name, or Babu]
+Sunan Fim: [movie title]
+Shekara: [release year or BA A GANE BA]
+Babban Jarumi: [lead actor or Ban gane ba]
+Tabbaci: [0-100]%
+
+For payment proof, return exactly:
+Shedar biya na kudi'''
+
+    with open(image_path, "rb") as image_file:
+        image_data = image_file.read()
+    if not image_data:
+        raise RuntimeError("GEMINI_IMAGE_INPUT_EMPTY")
+    body = {
+        "contents": [{"role": "user", "parts": [
+            {"text": prompt},
+            {"inline_data": {"mime_type": mime_type or "image/jpeg",
+                             "data": base64.b64encode(image_data).decode("ascii")}}
+        ]}],
+        "generationConfig": {"temperature": 0.0, "maxOutputTokens": 500}
+    }
+
+    last_error = None
+    for api_number, (api_id, api_name, api_key) in enumerate(api_rows, start=1):
+        clip2_touch_api(api_id)
+        clip2_gemini_task_status(task_id, api_number, api_started=True)
+        candidates = []
+        failures = []
+        for pass_number in (1, 2):
+            for model_index, model_name in enumerate(GEMINI_MODELS, start=1):
+                model_lock = _BOT2_MODEL_LOCKS.setdefault(model_name, threading.Lock())
+                with model_lock:
+                    try:
+                        url = ("https://generativelanguage.googleapis.com/v1beta/models/"
+                               + model_name + ":generateContent")
+                        response = requests.post(
+                            url,
+                            headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
+                            json=body,
+                            timeout=(20, 240)
+                        )
+                        if response.status_code != 200:
+                            detail = response.text[:900]
+                            failures.append(f"{model_name}: HTTP {response.status_code}: {detail}")
+                            clip2_gemini_task_status(task_id, api_number, pass_number,
+                                                     model_index, model_name, "❌ API error")
+                            continue
+                        data = response.json()
+                        response_candidates = data.get("candidates") or []
+                        if not response_candidates:
+                            failures.append(f"{model_name}: NO_CANDIDATES")
+                            clip2_gemini_task_status(task_id, api_number, pass_number,
+                                                     model_index, model_name, "📝 Babu amsa")
+                            continue
+                        parts = response_candidates[0].get("content", {}).get("parts", [])
+                        answer = "\n".join(part.get("text", "") for part in parts if part.get("text")).strip()
+                        if not answer:
+                            failures.append(f"{model_name}: EMPTY_RESPONSE")
+                            continue
+                        parsed = clip2_parse_image_answer(answer)
+                        parsed["model"] = model_name
+                        candidates.append(parsed)
+                        clip2_gemini_task_status(task_id, api_number, pass_number,
+                                                 model_index, model_name, "🟡 Amsa ta zo")
+                        if parsed["result_type"] == "payment_proof":
+                            clip2_gemini_task_status(task_id, api_number, task_complete=True)
+                            return ("Shedar biya na kudi", "", "", model_name, "", "payment_proof")
+                        if (parsed["title"] != "BA A GANE BA" and parsed["year"]
+                                and parsed["confidence"] >= 85):
+                            clip2_gemini_task_status(task_id, api_number, task_complete=True)
+                            return (parsed["title"], parsed["year"], parsed["actor"],
+                                    model_name, parsed["company"], "movie_identification")
+                        key = clip2_image_candidate_key(parsed)
+                        for previous in candidates[:-1]:
+                            if key == clip2_image_candidate_key(previous) and parsed["title"] != "BA A GANE BA":
+                                clip2_gemini_task_status(task_id, api_number, task_complete=True)
+                                return (parsed["title"], parsed["year"] or previous["year"],
+                                        parsed["actor"] if parsed["actor"] != "Ban gane ba" else previous["actor"],
+                                        previous["model"] + "+" + model_name,
+                                        parsed["company"], "movie_identification")
+                    except requests.exceptions.RequestException as error:
+                        last_error = error
+                        failures.append(f"{model_name}: {error}")
+                        clip2_gemini_task_status(task_id, api_number, pass_number,
+                                                 model_index, model_name, "⏳ Network/timeout")
+                    except Exception as error:
+                        last_error = error
+                        failures.append(f"{model_name}: {error}")
+                        clip2_gemini_task_status(task_id, api_number, pass_number,
+                                                 model_index, model_name, "❓ Error")
+        # Image identification is best-effort: after both full passes, return
+        # the strongest structured visual answer instead of disabling an API
+        # merely because the image has limited evidence or models disagree.
+        if candidates:
+            best = max(candidates, key=lambda item: item.get("confidence", 0))
+            if best.get("result_type") == "payment_proof":
+                clip2_gemini_task_status(task_id, api_number, task_complete=True)
+                return ("Shedar biya na kudi", "", "", best["model"], "", "payment_proof")
+            clip2_gemini_task_status(task_id, api_number, task_complete=True)
+            return (best.get("title") or "BA A GANE BA",
+                    best.get("year") or "",
+                    best.get("actor") or "Ban gane ba",
+                    best["model"], best.get("company") or "Babu",
+                    "movie_identification")
+
+        reason = (f"Two full image-model passes failed. {len(candidates)} candidates. "
+                  + " | ".join(failures[-8:]))
+        clip2_set_api_off(api_id, reason)
+        clip2_gemini_task_status(task_id, api_number, api_off=True)
+
+    raise Bot2AllApisExhausted("ALL_DATABASE_APIS_EXHAUSTED_FOR_IMAGE: " + str(last_error or "No accepted image result"))
+
+
+def clip2_process_image_task(task_id, user_id, payload, pyro_message,
+                             chat_id, message_id, user_name, monitor_id):
+    'Process exactly one Telegram image through the existing Pyrogram/Gemini stack.'
+    media, mime_type, image_size = clip2_verify_image(
+        pyro_message, chat_id, message_id, payload
+    )
+    clip2_save_payload(task_id, user_id, {
+        "bot2_media_type": "image", "bot2_file_id": media.file_id,
+        "bot2_file_unique_id": getattr(media, "file_unique_id", None),
+        "bot2_file_size": image_size, "bot2_source_verified": True,
+        "bot2_verified_user_id": user_id, "bot2_verified_chat_id": chat_id,
+        "bot2_verified_message_id": message_id, "bot2_image_mime_type": mime_type
+    })
+    image_path = clip2_image_cache_path(task_id, mime_type)
+    os.makedirs(os.path.dirname(image_path), exist_ok=True)
+    if not (os.path.isfile(image_path) and os.path.getsize(image_path) > 0):
+        clip2_set_status(task_id, user_id, "downloading")
+        partial_path = image_path + ".part"
+        try:
+            if os.path.exists(partial_path):
+                os.remove(partial_path)
+        except OSError:
+            pass
+        clip2_admin_debug(task_id, user_name, user_id, "IMAGE DOWNLOAD START",
+                          "Ana sauke hoto guda daya ta Bot 2 Pyrogram engine da yake amfani da shi wajen video.", monitor_id)
+        downloaded = bot2_pyro_run_async(
+            bot2_pyro_download(pyro_message, partial_path, None, None),
+            timeout=BOT2_MAX_DOWNLOAD_SECONDS
+        )
+        if not downloaded or not os.path.isfile(downloaded) or os.path.getsize(downloaded) <= 0:
+            raise RuntimeError("BOT2_PYROGRAM_IMAGE_DOWNLOAD_FAILED")
+        if os.path.getsize(downloaded) > BOT2_MAX_IMAGE_SIZE:
+            raise RuntimeError("IMAGE_EXCEEDS_50MB: " + clip2_size(os.path.getsize(downloaded)))
+        os.replace(downloaded, image_path)
+    if int(payload.get("bot2_artifacts_user_id", user_id)) != user_id:
+        raise RuntimeError("PERSISTED_IMAGE_USER_ID_MISMATCH")
+    clip2_save_payload(task_id, user_id, {
+        "bot2_image_download_completed": True,
+        "bot2_image_path": image_path,
+        "bot2_image_bytes": os.path.getsize(image_path),
+        "bot2_artifacts_task_id": task_id,
+        "bot2_artifacts_user_id": user_id
+    })
+    clip2_set_status(task_id, user_id, "identifying")
+    title, year, actor, model, company, result_type = clip2_gemini_identify_image(
+        image_path, mime_type, task_id, user_name, user_id, monitor_id
+    )
+    clip2_save_result(
+        task_id, user_id, title, year, actor, model, 0,
+        dubbing_company=company, media_type="image", result_type=result_type
+    )
+    if result_type == "payment_proof":
+        summary = "Shedar biya na kudi"
+    else:
+        summary = (f"Sunan Kamfani: {company or 'Babu'}\n"
+                   f"Sunan Fim: {title}\nShekara: {year or 'BA A GANE BA'}\n"
+                   f"Babban Jarumi: {actor}")
+    clip2_admin_debug(task_id, user_name, user_id, "IMAGE IDENTIFICATION COMPLETED",
+                      "✅ An ajiye amsar hoton a result_json.\n\n" + summary +
+                      f"\n\nModel: {model}\nMedia: IMAGE", monitor_id)
+    clip2_admin_send("🎉 BOT 2 — IMAGE TASK COMPLETED\n"
+                     f"User: {user_name}\nTask: {task_id}\n\n{summary}\n\n"
+                     f"Model: {model}\nDatabase: SAVED")
+    shutil.rmtree(clip2_review_frames_dir(task_id), ignore_errors=True)
 
 
 def clip2_requeue_after_all_apis_exhausted(task_id, user_id, reason):
@@ -3253,6 +3613,42 @@ def clip2_process_one_task(
         )
 
         # ----------------------------------------------------
+        # MEDIA TYPE ROUTING — IMAGE AND VIDEO USE SEPARATE PROMPTS.
+        # The existing video pipeline below is intentionally left intact.
+        # ----------------------------------------------------
+        stage = "SOURCE MEDIA TYPE DETECTION"
+        # Preserve the original video resume behavior: if its saved 10 frames or
+        # complete source video already exist, do not require another Telegram lookup.
+        cached_video_frames = clip2_get_cached_review_frames(task_id)
+        cached_source_video = clip2_get_cached_video(task_id)
+        source_message_for_type = None
+        if cached_video_frames or cached_source_video:
+            media_kind = "video"
+        else:
+            source_message_for_type = clip2_get_group_message(chat_id, message_id)
+            media_kind = clip2_detect_media_kind(source_message_for_type)
+        clip2_save_payload(task_id, user_id, {"bot2_detected_media_type": media_kind})
+        if media_kind == "image":
+            clip2_admin_debug(
+                task_id, user_name, user_id, "IMAGE TASK DETECTED",
+                "🖼 An gano hoto. Za a sauke hoto guda daya sannan a aika shi kai tsaye ga Image System. Ba za a cire frames 10 ba.",
+                monitor_id
+            )
+            stage = "IMAGE IDENTIFICATION SYSTEM"
+            clip2_process_image_task(
+                task_id, user_id, payload, source_message_for_type,
+                chat_id, message_id, user_name, monitor_id
+            )
+            return
+        if media_kind != "video":
+            raise RuntimeError("TELEGRAM_TASK_MEDIA_IS_NOT_IMAGE_OR_VIDEO")
+        clip2_admin_debug(
+            task_id, user_name, user_id, "VIDEO TASK DETECTED",
+            "🎬 An gano bidiyo. Za a ci gaba da tsohon Video System: download, frames 10, Gemini.",
+            monitor_id
+        )
+
+        # ----------------------------------------------------
         # RESUME CHECKPOINTS:
         # 1) Reuse all 10 valid saved frames.
         # 2) Otherwise reuse a complete saved video and regenerate frames.
@@ -3910,6 +4306,8 @@ def clip2_startup():
             "Gemini concurrency: 1 per model\n"
             "Gemini models per pass: all configured models; two full passes per API\n"
             "Full video download: ENABLED\n"
+            "Single-image direct analysis: ENABLED\n"
+            "Nigerian dubbing-company logo recognition: ENABLED\n"
             "Admin frame preview: ENABLED\n"
             "Admin stage debugging: ENABLED\n"
             "Database result: ENABLED\n"
@@ -3947,6 +4345,378 @@ def clip2_startup():
 # ============================================================
 # END PROGRAM SYSTEM
 # ============================================================
+
+
+
+
+
+
+BOT 2 — IMAGE SYSTEM ADD-ON BLOCK
+
+This is the separate image-system code block requested. It is ALREADY integrated
+into Bot2_full_updated.py. If you use the full updated file, do NOT paste this
+block again. It is provided separately so you can inspect/copy the image system.
+
+The full updated file also contains the required small integration edits:
+- optional image metadata fields in clip2_save_result();
+- media-type routing inside clip2_process_one_task();
+- the English poster/top-and-bottom cross-check added to the existing video prompt.
+
+The block uses existing Bot 2 objects/functions: Pyrogram client, database API keys,
+Gemini model list, worker locks, status/debug helpers, and cache helpers. It does not
+create a new Telegram bot, API key pool, downloader client, or worker pool.
+
+Paste location if manually integrating into the original file: before
+def clip2_requeue_after_all_apis_exhausted() and before def main() is called.
+The safest deployment is to replace the old Bot 2 file with Bot2_full_updated.py.
+
+# ============================================================
+# IMAGE IDENTIFICATION SYSTEM — SAME BOT 2 / SAME PYROGRAM / SAME GEMINI APIS
+# This is an independent media branch; the original video pipeline is unchanged.
+# ============================================================
+
+BOT2_MAX_IMAGE_SIZE = 50 * 1024 * 1024
+BOT2_IMAGE_COMPANIES = [
+    "Algaita", "Sultan", "Yusuf Zamani", "Mega", "C Man Record",
+    "Fikira", "Gwani", "PK Dubstudio", "D Love", "YC2K",
+    "Muhabbat", "Badawa", "Alhussain", "SAY", "Mai Maggi",
+    "Nass Dubstudio"
+]
+
+
+def clip2_detect_media_kind(pyro_message):
+    'Detect Telegram photo/image-document versus the existing video types.'
+    if getattr(pyro_message, "photo", None):
+        return "image"
+    document = getattr(pyro_message, "document", None)
+    if document and str(getattr(document, "mime_type", "") or "").lower().startswith("image/"):
+        return "image"
+    if getattr(pyro_message, "video", None):
+        return "video"
+    if document and str(getattr(document, "mime_type", "") or "").lower().startswith("video/"):
+        return "video"
+    return "unsupported"
+
+
+def clip2_verify_image(pyro_message, chat_id, message_id, payload):
+    if not pyro_message:
+        raise RuntimeError("TELEGRAM_MESSAGE_NOT_FOUND")
+    if int(pyro_message.chat.id) != int(chat_id):
+        raise RuntimeError("TELEGRAM_CHAT_ID_MISMATCH")
+    if int(pyro_message.id) != int(message_id):
+        raise RuntimeError("TELEGRAM_MESSAGE_ID_MISMATCH")
+    media = getattr(pyro_message, "photo", None) or getattr(pyro_message, "document", None)
+    if not media:
+        raise RuntimeError("TELEGRAM_MESSAGE_HAS_NO_IMAGE")
+    mime = (getattr(media, "mime_type", None) or "image/jpeg").lower()
+    if not mime.startswith("image/"):
+        raise RuntimeError("TELEGRAM_DOCUMENT_IS_NOT_IMAGE")
+    size = int(getattr(media, "file_size", 0) or 0)
+    if size <= 0:
+        raise RuntimeError("TELEGRAM_IMAGE_SIZE_UNKNOWN")
+    if size > BOT2_MAX_IMAGE_SIZE:
+        raise RuntimeError("IMAGE_EXCEEDS_50MB: " + clip2_size(size))
+    expected_unique = str(payload.get("file_unique_id") or "")
+    actual_unique = str(getattr(media, "file_unique_id", "") or "")
+    if expected_unique and actual_unique and expected_unique != actual_unique:
+        raise RuntimeError("TELEGRAM_FILE_UNIQUE_ID_MISMATCH")
+    if not getattr(media, "file_id", None):
+        raise RuntimeError("PYROGRAM_FILE_ID_MISSING")
+    return media, mime, size
+
+
+def clip2_image_cache_path(task_id, mime_type="image/jpeg"):
+    extension = ".png" if "png" in str(mime_type).lower() else ".webp" if "webp" in str(mime_type).lower() else ".jpg"
+    return os.path.join(clip2_review_frames_dir(task_id), "source_image" + extension)
+
+
+def clip2_parse_image_answer(answer):
+    'Parse only the compact image-system response agreed with the user.'
+    text = str(answer or "").strip()
+    compact = re.sub(r"[.!*_`\s]+", " ", text).strip().lower()
+    payment_markers = (
+        "shedar biya na kudi", "payment proof", "payment receipt",
+        "image type payment proof", "type payment proof"
+    )
+    if compact in {"shedar biya na kudi", "payment proof", "payment receipt"}:
+        return {
+            "result_type": "payment_proof", "title": "Shedar biya na kudi",
+            "year": "", "actor": "", "company": "", "confidence": 100,
+            "raw": text
+        }
+
+    aliases = {
+        "sunan kamfani": "company", "dubbing company": "company",
+        "company": "company", "sunan fim": "title", "movie title": "title",
+        "title": "title", "shekara": "year", "release year": "year",
+        "year": "year", "babban jarumi": "actor", "lead actor": "actor",
+        "main actor": "actor", "actor": "actor", "tabbaci": "confidence",
+        "confidence": "confidence"
+    }
+    fields = {}
+    for line in text.splitlines():
+        if ":" not in line:
+            continue
+        key, value = line.split(":", 1)
+        field = aliases.get(key.strip().lower().strip("*# "))
+        if field and value.strip():
+            fields[field] = value.strip().strip("*# `")
+    title = fields.get("title", "").strip()
+    year_raw = fields.get("year", "").strip()
+    year_match = re.search(r"\b(19|20)\d{2}\b", year_raw)
+    year = year_match.group(0) if year_match else ""
+    actor = fields.get("actor", "Ban gane ba").strip() or "Ban gane ba"
+    company = fields.get("company", "Babu").strip() or "Babu"
+    company_key = re.sub(r"[^a-z0-9]+", "", company.lower())
+    canonical_company = "Babu"
+    for known_company in BOT2_IMAGE_COMPANIES:
+        known_key = re.sub(r"[^a-z0-9]+", "", known_company.lower())
+        if company_key == known_key or (known_key and known_key in company_key):
+            canonical_company = known_company
+            break
+    company = canonical_company
+    confidence_match = re.search(r"(\d{1,3})", fields.get("confidence", ""))
+    confidence = min(100, int(confidence_match.group(1))) if confidence_match else 0
+    if not title or len(title) > 160:
+        title = "BA A GANE BA"
+    if title.lower() in {"unknown", "unknown movie", "not sure", "uncertain", "ba a tabbatar ba"}:
+        title = "BA A GANE BA"
+    if actor.lower() in {"unknown", "uncertain", "n/a", "none", "ba a tabbatar ba"}:
+        actor = "Ban gane ba"
+    return {
+        "result_type": "movie_identification", "title": title,
+        "year": year, "actor": actor, "company": company,
+        "confidence": confidence, "raw": text
+    }
+
+
+def clip2_image_candidate_key(candidate):
+    norm = lambda value: re.sub(r"[^a-z0-9]+", " ", str(value or "").lower()).strip()
+    return (candidate.get("result_type"), norm(candidate.get("title")),
+            norm(candidate.get("company")))
+
+
+def clip2_gemini_identify_image(image_path, mime_type, task_id, user_name, user_id, monitor_id):
+    'Use the existing database API keys, database models and per-model locks.'
+    if not os.path.isfile(image_path) or os.path.getsize(image_path) <= 0:
+        raise RuntimeError("GEMINI_IMAGE_FILE_MISSING_OR_EMPTY")
+    api_rows = clip2_get_enabled_apis()
+    if not api_rows:
+        raise Bot2AllApisExhausted("NO_ENABLED_API_KEYS_IN_APIS_TABLE")
+
+    company_list = "\n".join("- " + name for name in BOT2_IMAGE_COMPANIES)
+    prompt = f'''You are an expert movie-image identification assistant. Analyze the SINGLE supplied image carefully. It may be a movie poster, a cast collage, a single actor poster/photo, a movie scene/screenshot, a dubbed Hausa movie poster, a social-media screenshot, or a payment receipt.
+
+FIRST classify the image:
+1) PAYMENT PROOF: If it is a bank/payment transaction receipt or payment confirmation, output exactly this one line and nothing else: Shedar biya na kudi
+2) MOVIE IMAGE: If it is a movie poster, movie scene, actor image, or screenshot containing movie imagery, identify the movie and return the four fields below.
+
+NIGERIAN DUBBING COMPANY LOGO RULES:
+The following are the user's Nigerian Hausa dubbing-company names. Match a logo carefully by its actual design, emblem, and readable/abbreviated name; do not classify a foreign film production company/studio logo as one of these Nigerian dubbing companies:
+{company_list}
+
+- If the image clearly carries the logo of one of the listed Nigerian dubbing companies, output that company's name under Sunan Kamfani. Read the movie title printed by that dubbing company and use that localized/dubbed title as Sunan Fim. DO NOT search for, translate into, or return the foreign/original movie title in this case.
+- If the logo belongs to a foreign production company/studio, it is NOT a Nigerian dubbing-company logo. Continue identifying the movie's original title from the poster, actors, scene, and other evidence.
+- If no listed Nigerian dubbing-company logo is present, or the logo cannot confidently be matched to the list, continue identifying the movie's original title. Do not stop at saying the company is unknown.
+- Never guess that a logo is a dubbing company merely because it appears on a poster. The list above is the only list of Nigerian dubbing companies for this task.
+
+MOVIE IDENTIFICATION:
+- For a multi-actor poster, inspect all visible actors, composition, title text, and artwork.
+- For a single-actor image, identify the actor and determine whether it is a poster, promotional image, or movie scene.
+- For a scene/screenshot without a poster, use faces, costumes, setting, props, and known movie scenes to identify the film. Make your best evidence-based attempt even when the image contains limited clues.
+- Read movie titles in Hausa, English, or other visible languages accurately. Do not confuse a social-media username, watermark, creator logo, editing-app logo, or unrelated branding with a movie title.
+- Determine the actual release year. Do not confuse poster/trailer announcement dates or future scheduled dates with the release year. If not verifiable, use BA A GANE BA.
+- Give the best-known lead actor. If you cannot identify the lead actor, use exactly Ban gane ba.
+- Never invent a title, year, actor, or company. If the movie cannot be identified, use BA A GANE BA for the title and year, and Ban gane ba for the actor.
+
+Return ONLY one of these formats, with no explanation:
+
+For a movie image:
+Sunan Kamfani: [one exact listed company name, or Babu]
+Sunan Fim: [movie title]
+Shekara: [release year or BA A GANE BA]
+Babban Jarumi: [lead actor or Ban gane ba]
+Tabbaci: [0-100]%
+
+For payment proof, return exactly:
+Shedar biya na kudi'''
+
+    with open(image_path, "rb") as image_file:
+        image_data = image_file.read()
+    if not image_data:
+        raise RuntimeError("GEMINI_IMAGE_INPUT_EMPTY")
+    body = {
+        "contents": [{"role": "user", "parts": [
+            {"text": prompt},
+            {"inline_data": {"mime_type": mime_type or "image/jpeg",
+                             "data": base64.b64encode(image_data).decode("ascii")}}
+        ]}],
+        "generationConfig": {"temperature": 0.0, "maxOutputTokens": 500}
+    }
+
+    last_error = None
+    for api_number, (api_id, api_name, api_key) in enumerate(api_rows, start=1):
+        clip2_touch_api(api_id)
+        clip2_gemini_task_status(task_id, api_number, api_started=True)
+        candidates = []
+        failures = []
+        for pass_number in (1, 2):
+            for model_index, model_name in enumerate(GEMINI_MODELS, start=1):
+                model_lock = _BOT2_MODEL_LOCKS.setdefault(model_name, threading.Lock())
+                with model_lock:
+                    try:
+                        url = ("https://generativelanguage.googleapis.com/v1beta/models/"
+                               + model_name + ":generateContent")
+                        response = requests.post(
+                            url,
+                            headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
+                            json=body,
+                            timeout=(20, 240)
+                        )
+                        if response.status_code != 200:
+                            detail = response.text[:900]
+                            failures.append(f"{model_name}: HTTP {response.status_code}: {detail}")
+                            clip2_gemini_task_status(task_id, api_number, pass_number,
+                                                     model_index, model_name, "❌ API error")
+                            continue
+                        data = response.json()
+                        response_candidates = data.get("candidates") or []
+                        if not response_candidates:
+                            failures.append(f"{model_name}: NO_CANDIDATES")
+                            clip2_gemini_task_status(task_id, api_number, pass_number,
+                                                     model_index, model_name, "📝 Babu amsa")
+                            continue
+                        parts = response_candidates[0].get("content", {}).get("parts", [])
+                        answer = "\n".join(part.get("text", "") for part in parts if part.get("text")).strip()
+                        if not answer:
+                            failures.append(f"{model_name}: EMPTY_RESPONSE")
+                            continue
+                        parsed = clip2_parse_image_answer(answer)
+                        parsed["model"] = model_name
+                        candidates.append(parsed)
+                        clip2_gemini_task_status(task_id, api_number, pass_number,
+                                                 model_index, model_name, "🟡 Amsa ta zo")
+                        if parsed["result_type"] == "payment_proof":
+                            clip2_gemini_task_status(task_id, api_number, task_complete=True)
+                            return ("Shedar biya na kudi", "", "", model_name, "", "payment_proof")
+                        if (parsed["title"] != "BA A GANE BA" and parsed["year"]
+                                and parsed["confidence"] >= 85):
+                            clip2_gemini_task_status(task_id, api_number, task_complete=True)
+                            return (parsed["title"], parsed["year"], parsed["actor"],
+                                    model_name, parsed["company"], "movie_identification")
+                        key = clip2_image_candidate_key(parsed)
+                        for previous in candidates[:-1]:
+                            if key == clip2_image_candidate_key(previous) and parsed["title"] != "BA A GANE BA":
+                                clip2_gemini_task_status(task_id, api_number, task_complete=True)
+                                return (parsed["title"], parsed["year"] or previous["year"],
+                                        parsed["actor"] if parsed["actor"] != "Ban gane ba" else previous["actor"],
+                                        previous["model"] + "+" + model_name,
+                                        parsed["company"], "movie_identification")
+                    except requests.exceptions.RequestException as error:
+                        last_error = error
+                        failures.append(f"{model_name}: {error}")
+                        clip2_gemini_task_status(task_id, api_number, pass_number,
+                                                 model_index, model_name, "⏳ Network/timeout")
+                    except Exception as error:
+                        last_error = error
+                        failures.append(f"{model_name}: {error}")
+                        clip2_gemini_task_status(task_id, api_number, pass_number,
+                                                 model_index, model_name, "❓ Error")
+        # Image identification is best-effort: after both full passes, return
+        # the strongest structured visual answer instead of disabling an API
+        # merely because the image has limited evidence or models disagree.
+        if candidates:
+            best = max(candidates, key=lambda item: item.get("confidence", 0))
+            if best.get("result_type") == "payment_proof":
+                clip2_gemini_task_status(task_id, api_number, task_complete=True)
+                return ("Shedar biya na kudi", "", "", best["model"], "", "payment_proof")
+            clip2_gemini_task_status(task_id, api_number, task_complete=True)
+            return (best.get("title") or "BA A GANE BA",
+                    best.get("year") or "",
+                    best.get("actor") or "Ban gane ba",
+                    best["model"], best.get("company") or "Babu",
+                    "movie_identification")
+
+        reason = (f"Two full image-model passes failed. {len(candidates)} candidates. "
+                  + " | ".join(failures[-8:]))
+        clip2_set_api_off(api_id, reason)
+        clip2_gemini_task_status(task_id, api_number, api_off=True)
+
+    raise Bot2AllApisExhausted("ALL_DATABASE_APIS_EXHAUSTED_FOR_IMAGE: " + str(last_error or "No accepted image result"))
+
+
+def clip2_process_image_task(task_id, user_id, payload, pyro_message,
+                             chat_id, message_id, user_name, monitor_id):
+    'Process exactly one Telegram image through the existing Pyrogram/Gemini stack.'
+    media, mime_type, image_size = clip2_verify_image(
+        pyro_message, chat_id, message_id, payload
+    )
+    clip2_save_payload(task_id, user_id, {
+        "bot2_media_type": "image", "bot2_file_id": media.file_id,
+        "bot2_file_unique_id": getattr(media, "file_unique_id", None),
+        "bot2_file_size": image_size, "bot2_source_verified": True,
+        "bot2_verified_user_id": user_id, "bot2_verified_chat_id": chat_id,
+        "bot2_verified_message_id": message_id, "bot2_image_mime_type": mime_type
+    })
+    image_path = clip2_image_cache_path(task_id, mime_type)
+    os.makedirs(os.path.dirname(image_path), exist_ok=True)
+    if not (os.path.isfile(image_path) and os.path.getsize(image_path) > 0):
+        clip2_set_status(task_id, user_id, "downloading")
+        partial_path = image_path + ".part"
+        try:
+            if os.path.exists(partial_path):
+                os.remove(partial_path)
+        except OSError:
+            pass
+        clip2_admin_debug(task_id, user_name, user_id, "IMAGE DOWNLOAD START",
+                          "Ana sauke hoto guda daya ta Bot 2 Pyrogram engine da yake amfani da shi wajen video.", monitor_id)
+        downloaded = bot2_pyro_run_async(
+            bot2_pyro_download(pyro_message, partial_path, None, None),
+            timeout=BOT2_MAX_DOWNLOAD_SECONDS
+        )
+        if not downloaded or not os.path.isfile(downloaded) or os.path.getsize(downloaded) <= 0:
+            raise RuntimeError("BOT2_PYROGRAM_IMAGE_DOWNLOAD_FAILED")
+        if os.path.getsize(downloaded) > BOT2_MAX_IMAGE_SIZE:
+            raise RuntimeError("IMAGE_EXCEEDS_50MB: " + clip2_size(os.path.getsize(downloaded)))
+        os.replace(downloaded, image_path)
+    if int(payload.get("bot2_artifacts_user_id", user_id)) != user_id:
+        raise RuntimeError("PERSISTED_IMAGE_USER_ID_MISMATCH")
+    clip2_save_payload(task_id, user_id, {
+        "bot2_image_download_completed": True,
+        "bot2_image_path": image_path,
+        "bot2_image_bytes": os.path.getsize(image_path),
+        "bot2_artifacts_task_id": task_id,
+        "bot2_artifacts_user_id": user_id
+    })
+    clip2_set_status(task_id, user_id, "identifying")
+    title, year, actor, model, company, result_type = clip2_gemini_identify_image(
+        image_path, mime_type, task_id, user_name, user_id, monitor_id
+    )
+    clip2_save_result(
+        task_id, user_id, title, year, actor, model, 0,
+        dubbing_company=company, media_type="image", result_type=result_type
+    )
+    if result_type == "payment_proof":
+        summary = "Shedar biya na kudi"
+    else:
+        summary = (f"Sunan Kamfani: {company or 'Babu'}\n"
+                   f"Sunan Fim: {title}\nShekara: {year or 'BA A GANE BA'}\n"
+                   f"Babban Jarumi: {actor}")
+    clip2_admin_debug(task_id, user_name, user_id, "IMAGE IDENTIFICATION COMPLETED",
+                      "✅ An ajiye amsar hoton a result_json.\n\n" + summary +
+                      f"\n\nModel: {model}\nMedia: IMAGE", monitor_id)
+    clip2_admin_send("🎉 BOT 2 — IMAGE TASK COMPLETED\n"
+                     f"User: {user_name}\nTask: {task_id}\n\n{summary}\n\n"
+                     f"Model: {model}\nDatabase: SAVED")
+    shutil.rmtree(clip2_review_frames_dir(task_id), ignore_errors=True)
+
+
+
+
+#==========================================
+#END NEW PHOTO SYSTEM
+#==========================================
+
 
 
 # ============================================================
