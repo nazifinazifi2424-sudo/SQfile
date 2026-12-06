@@ -790,27 +790,6 @@ def clip2_admin_edit(message_id, message):
         return False
 
 
-def clip2_image_download_trace(task_id, user_name, user_id, stage, details, status="INFO"):
-    """Send image-routing/download diagnostics directly to ADMIN_ID without editing task logic."""
-    try:
-        message = (
-            f"{'🔴' if status == 'ERROR' else '🟡' if status == 'WARN' else '🔵'} "
-            f"BOT 2 IMAGE TRACE — {status}\n"
-            "━━━━━━━━━━━━━━━━━━━━\n"
-            f"User: {user_name}\n"
-            f"User ID: {user_id}\n"
-            f"Task ID: {task_id}\n"
-            f"Worker: {clip2_current_worker_id()}\n"
-            f"Stage: {stage}\n\n"
-            f"{str(details)[:2600]}\n"
-            "━━━━━━━━━━━━━━━━━━━━"
-        )
-        BOT2_LOGGER.info("IMAGE_TRACE | task=%s user=%s stage=%s | %s", task_id, user_id, stage, str(details).replace("\n", " | ")[:1800])
-        clip2_admin_send(message)
-    except Exception:
-        BOT2_LOGGER.exception("IMAGE TRACE REPORT FAILED task=%s stage=%s", task_id, stage)
-
-
 def clip2_admin_debug(
     task_id,
     user_name,
@@ -2721,33 +2700,8 @@ Shedar biya na kudi'''
 def clip2_process_image_task(task_id, user_id, payload, pyro_message,
                              chat_id, message_id, user_name, monitor_id):
     'Process exactly one Telegram image through the existing Pyrogram/Gemini stack.'
-    clip2_image_download_trace(
-        task_id, user_name, user_id, "IMAGE VERIFICATION START",
-        f"Ana tabbatar da cewa saƙon hoto ne. chat_id={chat_id}; message_id={message_id}."
-    )
-    try:
-        media, mime_type, image_size = clip2_verify_image(
-            pyro_message, chat_id, message_id, payload
-        )
-    except Exception as verify_error:
-        clip2_image_download_trace(
-            task_id, user_name, user_id, "IMAGE VERIFICATION FAILED",
-            f"Exception type: {type(verify_error).__name__}\n"
-            f"Exception: {str(verify_error)[:1400]}\n"
-            f"Message object: {type(pyro_message).__name__ if pyro_message is not None else 'None'}\n"
-            f"Has photo: {bool(getattr(pyro_message, 'photo', None)) if pyro_message else False}\n"
-            f"Has document: {bool(getattr(pyro_message, 'document', None)) if pyro_message else False}\n"
-            "An kasa tabbatar da hoton kafin download ya fara.",
-            status="ERROR"
-        )
-        raise
-    clip2_image_download_trace(
-        task_id, user_name, user_id, "IMAGE VERIFIED — READY TO DOWNLOAD",
-        f"MIME type: {mime_type}\nFile size: {image_size} bytes ({clip2_size(image_size)})\n"
-        f"Download limit: {BOT2_MAX_IMAGE_SIZE} bytes ({clip2_size(BOT2_MAX_IMAGE_SIZE)})\n"
-        f"File ID present: {bool(getattr(media, 'file_id', None))}\n"
-        f"File unique ID present: {bool(getattr(media, 'file_unique_id', None))}\n"
-        f"Telegram media class: {type(media).__name__}"
+    media, mime_type, image_size = clip2_verify_image(
+        pyro_message, chat_id, message_id, payload
     )
     clip2_save_payload(task_id, user_id, {
         "bot2_media_type": "image", "bot2_file_id": media.file_id,
@@ -2768,100 +2722,17 @@ def clip2_process_image_task(task_id, user_id, payload, pyro_message,
             pass
         clip2_admin_debug(task_id, user_name, user_id, "IMAGE DOWNLOAD START",
                           "Ana sauke hoto guda daya ta Bot 2 Pyrogram engine da yake amfani da shi wajen video.", monitor_id)
-        clip2_image_download_trace(
-            task_id, user_name, user_id, "IMAGE DOWNLOAD STARTED",
-            f"Pyrogram download_media zai sauke message media yanzu.\n"
-            f"Temporary path: {partial_path}\n"
-            f"Expected image path: {image_path}\n"
-            f"Image size from Telegram metadata: {image_size} bytes\n"
-            f"Configured timeout: {BOT2_MAX_DOWNLOAD_SECONDS} seconds\n"
-            f"Configured image limit: {BOT2_MAX_IMAGE_SIZE} bytes"
-        )
-        download_started_at = time.time()
-        try:
-            downloaded = bot2_pyro_run_async(
-                bot2_pyro_download(pyro_message, partial_path, None, None),
-                timeout=BOT2_MAX_DOWNLOAD_SECONDS
-            )
-        except Exception as download_error:
-            elapsed = time.time() - download_started_at
-            partial_exists = os.path.isfile(partial_path)
-            partial_size = os.path.getsize(partial_path) if partial_exists else 0
-            error_name = type(download_error).__name__
-            error_text = str(download_error)
-            error_upper = error_text.upper()
-            if "FLOOD" in error_upper or "WAIT" in error_upper:
-                likely_cause = "Telegram flood-wait/rate-limit ko download rate restriction na Telegram/Pyrogram."
-            elif "TIMEOUT" in error_upper or "TIMED OUT" in error_upper:
-                likely_cause = "Download ya Pyrogram operation ya wuce timeout."
-            elif "FILE_REFERENCE" in error_upper:
-                likely_cause = "Telegram file reference ya ƙare ko ya zama invalid; a sake samo fresh message/file reference."
-            elif "FILE_PART" in error_upper or "FILE_TOO" in error_upper or "LIMIT" in error_upper:
-                likely_cause = "Akwai yiwuwar Telegram file-size/part/limit restriction."
-            elif "MESSAGE" in error_upper or "PEER" in error_upper or "CHAT" in error_upper:
-                likely_cause = "Akwai yiwuwar matsalar samun Telegram message/chat/permission."
-            else:
-                likely_cause = "Ba a tantance takamaiman dalili daga sunan error ba; cikakken exception yana ƙasa."
-            clip2_image_download_trace(
-                task_id, user_name, user_id, "IMAGE DOWNLOAD FAILED",
-                f"Exception type: {error_name}\n"
-                f"Exception: {error_text[:1500]}\n"
-                f"Likely category (diagnostic only): {likely_cause}\n"
-                f"Elapsed seconds: {elapsed:.2f}\n"
-                f"Partial file exists: {partial_exists}\n"
-                f"Partial file bytes: {partial_size}\n"
-                f"Telegram metadata size: {image_size} bytes\n"
-                f"Pyrogram client ready: {_BOT2_PYRO_READY.is_set()}\n"
-                "An kasa sauke hoton. Wannan rahoto bai canza retry ko task status ba.",
-                status="ERROR"
-            )
-            raise
-        elapsed = time.time() - download_started_at
-        clip2_image_download_trace(
-            task_id, user_name, user_id, "PYROGRAM DOWNLOAD RETURNED",
-            f"Returned path: {downloaded}\n"
-            f"Elapsed seconds: {elapsed:.2f}\n"
-            f"Path exists: {bool(downloaded and os.path.isfile(downloaded))}\n"
-            f"File bytes: {os.path.getsize(downloaded) if downloaded and os.path.isfile(downloaded) else 0}"
+        downloaded = bot2_pyro_run_async(
+            bot2_pyro_download(pyro_message, partial_path, None, None),
+            timeout=BOT2_MAX_DOWNLOAD_SECONDS
         )
         if not downloaded or not os.path.isfile(downloaded) or os.path.getsize(downloaded) <= 0:
-            clip2_image_download_trace(
-                task_id, user_name, user_id, "IMAGE DOWNLOAD RETURNED EMPTY FILE",
-                f"Pyrogram returned: {downloaded!r}\n"
-                f"Partial path exists: {os.path.isfile(partial_path)}\n"
-                f"Partial bytes: {os.path.getsize(partial_path) if os.path.isfile(partial_path) else 0}\n"
-                "Ba a samu cikakken file mai bytes sama da sifili ba.",
-                status="ERROR"
-            )
             raise RuntimeError("BOT2_PYROGRAM_IMAGE_DOWNLOAD_FAILED")
-        actual_download_size = os.path.getsize(downloaded)
-        if actual_download_size > BOT2_MAX_IMAGE_SIZE:
-            clip2_image_download_trace(
-                task_id, user_name, user_id, "DOWNLOADED IMAGE EXCEEDS LIMIT",
-                f"Downloaded bytes: {actual_download_size}\n"
-                f"Allowed bytes: {BOT2_MAX_IMAGE_SIZE}\n"
-                "An sauke file amma ya wuce iyakar 50MB.",
-                status="ERROR"
-            )
-            raise RuntimeError("IMAGE_EXCEEDS_50MB: " + clip2_size(actual_download_size))
+        if os.path.getsize(downloaded) > BOT2_MAX_IMAGE_SIZE:
+            raise RuntimeError("IMAGE_EXCEEDS_50MB: " + clip2_size(os.path.getsize(downloaded)))
         os.replace(downloaded, image_path)
-        clip2_image_download_trace(
-            task_id, user_name, user_id, "IMAGE DOWNLOAD SUCCESS",
-            f"Final image path: {image_path}\n"
-            f"Downloaded bytes: {actual_download_size}\n"
-            f"Telegram metadata bytes: {image_size}\n"
-            f"Elapsed seconds: {elapsed:.2f}\n"
-            "An sauke hoton cikin nasara kuma an mayar da shi final cache path."
-        )
     if int(payload.get("bot2_artifacts_user_id", user_id)) != user_id:
         raise RuntimeError("PERSISTED_IMAGE_USER_ID_MISMATCH")
-    clip2_image_download_trace(
-        task_id, user_name, user_id, "IMAGE FILE READY FOR GEMINI",
-        f"Image path exists: {os.path.isfile(image_path)}\n"
-        f"Image bytes: {os.path.getsize(image_path) if os.path.isfile(image_path) else 0}\n"
-        f"Image MIME: {mime_type}\n"
-        "Matakin download ya wuce; ana shirya aika hoton zuwa Gemini."
-    )
     clip2_save_payload(task_id, user_id, {
         "bot2_image_download_completed": True,
         "bot2_image_path": image_path,
@@ -3656,13 +3527,6 @@ def clip2_process_one_task(
         ):
             return
 
-        clip2_image_download_trace(
-            task_id, user_name, user_id, "DATABASE TASK CLAIMED",
-            "Bot 2 ya yi nasarar claim task daga tasks table.\n"
-            f"Worker: {worker_id}\n"
-            "Task yanzu yana karkashin wannan worker; atomic claim ya riga ya yi nasara."
-        )
-
         clip2_admin_debug(
             task_id,
             user_name,
@@ -3728,12 +3592,6 @@ def clip2_process_one_task(
         chat_id, message_id = (
             clip2_get_source_ids(payload)
         )
-        clip2_image_download_trace(
-            task_id, user_name, user_id, "SOURCE MESSAGE IDS READ",
-            f"Source chat_id: {chat_id}\nSource message_id: {message_id}\n"
-            f"Expected group: {CLIP_CHANNEL_VIDEO}\n"
-            "Ana shirin samo ainihin saƙon Telegram daga group."
-        )
 
         if int(chat_id) != int(CLIP_CHANNEL_VIDEO):
 
@@ -3766,60 +3624,10 @@ def clip2_process_one_task(
         source_message_for_type = None
         if cached_video_frames or cached_source_video:
             media_kind = "video"
-            clip2_image_download_trace(
-                task_id, user_name, user_id, "MEDIA ROUTING USED VIDEO CACHE",
-                f"Cached frames found: {bool(cached_video_frames)}\n"
-                f"Cached source video found: {bool(cached_source_video)}\n"
-                "Saboda cache ya nuna video, wannan task bai sake zuwa Telegram wajen gano media type ba.",
-                status="WARN"
-            )
         else:
-            clip2_image_download_trace(
-                task_id, user_name, user_id, "TELEGRAM GROUP MESSAGE FETCH START",
-                f"Ana neman saƙo yanzu. chat_id={chat_id}; message_id={message_id}."
-            )
-            try:
-                source_message_for_type = clip2_get_group_message(chat_id, message_id)
-            except Exception as fetch_error:
-                clip2_image_download_trace(
-                    task_id, user_name, user_id, "TELEGRAM GROUP MESSAGE FETCH FAILED",
-                    f"Exception type: {type(fetch_error).__name__}\n"
-                    f"Exception: {str(fetch_error)[:1400]}\n"
-                    f"chat_id={chat_id}; message_id={message_id}\n"
-                    "A nan ne aka kasa samo saƙon daga group; ba a kai ga sauke hoton ba.",
-                    status="ERROR"
-                )
-                raise
-            if source_message_for_type is None:
-                clip2_image_download_trace(
-                    task_id, user_name, user_id, "TELEGRAM MESSAGE RETURNED EMPTY",
-                    f"chat_id={chat_id}; message_id={message_id}; Telegram/Pyrogram bai dawo da message ba.",
-                    status="ERROR"
-                )
-            else:
-                photo_obj = getattr(source_message_for_type, "photo", None)
-                document_obj = getattr(source_message_for_type, "document", None)
-                video_obj = getattr(source_message_for_type, "video", None)
-                doc_mime = getattr(document_obj, "mime_type", None) if document_obj else None
-                clip2_image_download_trace(
-                    task_id, user_name, user_id, "TELEGRAM GROUP MESSAGE FETCHED",
-                    f"Message class: {type(source_message_for_type).__name__}\n"
-                    f"Message chat_id: {getattr(getattr(source_message_for_type, 'chat', None), 'id', None)}\n"
-                    f"Message id: {getattr(source_message_for_type, 'id', None)}\n"
-                    f"Has photo: {bool(photo_obj)}\nHas document: {bool(document_obj)}\n"
-                    f"Document MIME: {doc_mime}\nHas video: {bool(video_obj)}\n"
-                    f"Photo size: {getattr(photo_obj, 'file_size', None) if photo_obj else None}\n"
-                    f"Document size: {getattr(document_obj, 'file_size', None) if document_obj else None}"
-                )
+            source_message_for_type = clip2_get_group_message(chat_id, message_id)
             media_kind = clip2_detect_media_kind(source_message_for_type)
         clip2_save_payload(task_id, user_id, {"bot2_detected_media_type": media_kind})
-        clip2_image_download_trace(
-            task_id, user_name, user_id, "MEDIA TYPE DETECTED",
-            f"Detected media type: {media_kind}\n"
-            f"Cached video frames: {bool(cached_video_frames)}\n"
-            f"Cached source video: {bool(cached_source_video)}\n"
-            "Wannan shi ne reshen da Bot 2 zai bi."
-        )
         if media_kind == "image":
             clip2_admin_debug(
                 task_id, user_name, user_id, "IMAGE TASK DETECTED",
@@ -4537,367 +4345,6 @@ def clip2_startup():
 # ============================================================
 # END PROGRAM SYSTEM
 # ============================================================
-
-
-BOT 2 — IMAGE SYSTEM ADD-ON BLOCK
-
-This is the separate image-system code block requested. It is ALREADY integrated
-into Bot2_full_updated.py. If you use the full updated file, do NOT paste this
-block again. It is provided separately so you can inspect/copy the image system.
-
-The full updated file also contains the required small integration edits:
-- optional image metadata fields in clip2_save_result();
-- media-type routing inside clip2_process_one_task();
-- the English poster/top-and-bottom cross-check added to the existing video prompt.
-
-The block uses existing Bot 2 objects/functions: Pyrogram client, database API keys,
-Gemini model list, worker locks, status/debug helpers, and cache helpers. It does not
-create a new Telegram bot, API key pool, downloader client, or worker pool.
-
-Paste location if manually integrating into the original file: before
-def clip2_requeue_after_all_apis_exhausted() and before def main() is called.
-The safest deployment is to replace the old Bot 2 file with Bot2_full_updated.py.
-
-# ============================================================
-# IMAGE IDENTIFICATION SYSTEM — SAME BOT 2 / SAME PYROGRAM / SAME GEMINI APIS
-# This is an independent media branch; the original video pipeline is unchanged.
-# ============================================================
-
-BOT2_MAX_IMAGE_SIZE = 50 * 1024 * 1024
-BOT2_IMAGE_COMPANIES = [
-    "Algaita", "Sultan", "Yusuf Zamani", "Mega", "C Man Record",
-    "Fikira", "Gwani", "PK Dubstudio", "D Love", "YC2K",
-    "Muhabbat", "Badawa", "Alhussain", "SAY", "Mai Maggi",
-    "Nass Dubstudio"
-]
-
-
-def clip2_detect_media_kind(pyro_message):
-    'Detect Telegram photo/image-document versus the existing video types.'
-    if getattr(pyro_message, "photo", None):
-        return "image"
-    document = getattr(pyro_message, "document", None)
-    if document and str(getattr(document, "mime_type", "") or "").lower().startswith("image/"):
-        return "image"
-    if getattr(pyro_message, "video", None):
-        return "video"
-    if document and str(getattr(document, "mime_type", "") or "").lower().startswith("video/"):
-        return "video"
-    return "unsupported"
-
-
-def clip2_verify_image(pyro_message, chat_id, message_id, payload):
-    if not pyro_message:
-        raise RuntimeError("TELEGRAM_MESSAGE_NOT_FOUND")
-    if int(pyro_message.chat.id) != int(chat_id):
-        raise RuntimeError("TELEGRAM_CHAT_ID_MISMATCH")
-    if int(pyro_message.id) != int(message_id):
-        raise RuntimeError("TELEGRAM_MESSAGE_ID_MISMATCH")
-    media = getattr(pyro_message, "photo", None) or getattr(pyro_message, "document", None)
-    if not media:
-        raise RuntimeError("TELEGRAM_MESSAGE_HAS_NO_IMAGE")
-    mime = (getattr(media, "mime_type", None) or "image/jpeg").lower()
-    if not mime.startswith("image/"):
-        raise RuntimeError("TELEGRAM_DOCUMENT_IS_NOT_IMAGE")
-    size = int(getattr(media, "file_size", 0) or 0)
-    if size <= 0:
-        raise RuntimeError("TELEGRAM_IMAGE_SIZE_UNKNOWN")
-    if size > BOT2_MAX_IMAGE_SIZE:
-        raise RuntimeError("IMAGE_EXCEEDS_50MB: " + clip2_size(size))
-    expected_unique = str(payload.get("file_unique_id") or "")
-    actual_unique = str(getattr(media, "file_unique_id", "") or "")
-    if expected_unique and actual_unique and expected_unique != actual_unique:
-        raise RuntimeError("TELEGRAM_FILE_UNIQUE_ID_MISMATCH")
-    if not getattr(media, "file_id", None):
-        raise RuntimeError("PYROGRAM_FILE_ID_MISSING")
-    return media, mime, size
-
-
-def clip2_image_cache_path(task_id, mime_type="image/jpeg"):
-    extension = ".png" if "png" in str(mime_type).lower() else ".webp" if "webp" in str(mime_type).lower() else ".jpg"
-    return os.path.join(clip2_review_frames_dir(task_id), "source_image" + extension)
-
-
-def clip2_parse_image_answer(answer):
-    'Parse only the compact image-system response agreed with the user.'
-    text = str(answer or "").strip()
-    compact = re.sub(r"[.!*_`\s]+", " ", text).strip().lower()
-    payment_markers = (
-        "shedar biya na kudi", "payment proof", "payment receipt",
-        "image type payment proof", "type payment proof"
-    )
-    if compact in {"shedar biya na kudi", "payment proof", "payment receipt"}:
-        return {
-            "result_type": "payment_proof", "title": "Shedar biya na kudi",
-            "year": "", "actor": "", "company": "", "confidence": 100,
-            "raw": text
-        }
-
-    aliases = {
-        "sunan kamfani": "company", "dubbing company": "company",
-        "company": "company", "sunan fim": "title", "movie title": "title",
-        "title": "title", "shekara": "year", "release year": "year",
-        "year": "year", "babban jarumi": "actor", "lead actor": "actor",
-        "main actor": "actor", "actor": "actor", "tabbaci": "confidence",
-        "confidence": "confidence"
-    }
-    fields = {}
-    for line in text.splitlines():
-        if ":" not in line:
-            continue
-        key, value = line.split(":", 1)
-        field = aliases.get(key.strip().lower().strip("*# "))
-        if field and value.strip():
-            fields[field] = value.strip().strip("*# `")
-    title = fields.get("title", "").strip()
-    year_raw = fields.get("year", "").strip()
-    year_match = re.search(r"\b(19|20)\d{2}\b", year_raw)
-    year = year_match.group(0) if year_match else ""
-    actor = fields.get("actor", "Ban gane ba").strip() or "Ban gane ba"
-    company = fields.get("company", "Babu").strip() or "Babu"
-    company_key = re.sub(r"[^a-z0-9]+", "", company.lower())
-    canonical_company = "Babu"
-    for known_company in BOT2_IMAGE_COMPANIES:
-        known_key = re.sub(r"[^a-z0-9]+", "", known_company.lower())
-        if company_key == known_key or (known_key and known_key in company_key):
-            canonical_company = known_company
-            break
-    company = canonical_company
-    confidence_match = re.search(r"(\d{1,3})", fields.get("confidence", ""))
-    confidence = min(100, int(confidence_match.group(1))) if confidence_match else 0
-    if not title or len(title) > 160:
-        title = "BA A GANE BA"
-    if title.lower() in {"unknown", "unknown movie", "not sure", "uncertain", "ba a tabbatar ba"}:
-        title = "BA A GANE BA"
-    if actor.lower() in {"unknown", "uncertain", "n/a", "none", "ba a tabbatar ba"}:
-        actor = "Ban gane ba"
-    return {
-        "result_type": "movie_identification", "title": title,
-        "year": year, "actor": actor, "company": company,
-        "confidence": confidence, "raw": text
-    }
-
-
-def clip2_image_candidate_key(candidate):
-    norm = lambda value: re.sub(r"[^a-z0-9]+", " ", str(value or "").lower()).strip()
-    return (candidate.get("result_type"), norm(candidate.get("title")),
-            norm(candidate.get("company")))
-
-
-def clip2_gemini_identify_image(image_path, mime_type, task_id, user_name, user_id, monitor_id):
-    'Use the existing database API keys, database models and per-model locks.'
-    if not os.path.isfile(image_path) or os.path.getsize(image_path) <= 0:
-        raise RuntimeError("GEMINI_IMAGE_FILE_MISSING_OR_EMPTY")
-    api_rows = clip2_get_enabled_apis()
-    if not api_rows:
-        raise Bot2AllApisExhausted("NO_ENABLED_API_KEYS_IN_APIS_TABLE")
-
-    company_list = "\n".join("- " + name for name in BOT2_IMAGE_COMPANIES)
-    prompt = f'''You are an expert movie-image identification assistant. Analyze the SINGLE supplied image carefully. It may be a movie poster, a cast collage, a single actor poster/photo, a movie scene/screenshot, a dubbed Hausa movie poster, a social-media screenshot, or a payment receipt.
-
-FIRST classify the image:
-1) PAYMENT PROOF: If it is a bank/payment transaction receipt or payment confirmation, output exactly this one line and nothing else: Shedar biya na kudi
-2) MOVIE IMAGE: If it is a movie poster, movie scene, actor image, or screenshot containing movie imagery, identify the movie and return the four fields below.
-
-NIGERIAN DUBBING COMPANY LOGO RULES:
-The following are the user's Nigerian Hausa dubbing-company names. Match a logo carefully by its actual design, emblem, and readable/abbreviated name; do not classify a foreign film production company/studio logo as one of these Nigerian dubbing companies:
-{company_list}
-
-- If the image clearly carries the logo of one of the listed Nigerian dubbing companies, output that company's name under Sunan Kamfani. Read the movie title printed by that dubbing company and use that localized/dubbed title as Sunan Fim. DO NOT search for, translate into, or return the foreign/original movie title in this case.
-- If the logo belongs to a foreign production company/studio, it is NOT a Nigerian dubbing-company logo. Continue identifying the movie's original title from the poster, actors, scene, and other evidence.
-- If no listed Nigerian dubbing-company logo is present, or the logo cannot confidently be matched to the list, continue identifying the movie's original title. Do not stop at saying the company is unknown.
-- Never guess that a logo is a dubbing company merely because it appears on a poster. The list above is the only list of Nigerian dubbing companies for this task.
-
-MOVIE IDENTIFICATION:
-- For a multi-actor poster, inspect all visible actors, composition, title text, and artwork.
-- For a single-actor image, identify the actor and determine whether it is a poster, promotional image, or movie scene.
-- For a scene/screenshot without a poster, use faces, costumes, setting, props, and known movie scenes to identify the film. Make your best evidence-based attempt even when the image contains limited clues.
-- Read movie titles in Hausa, English, or other visible languages accurately. Do not confuse a social-media username, watermark, creator logo, editing-app logo, or unrelated branding with a movie title.
-- Determine the actual release year. Do not confuse poster/trailer announcement dates or future scheduled dates with the release year. If not verifiable, use BA A GANE BA.
-- Give the best-known lead actor. If you cannot identify the lead actor, use exactly Ban gane ba.
-- Never invent a title, year, actor, or company. If the movie cannot be identified, use BA A GANE BA for the title and year, and Ban gane ba for the actor.
-
-Return ONLY one of these formats, with no explanation:
-
-For a movie image:
-Sunan Kamfani: [one exact listed company name, or Babu]
-Sunan Fim: [movie title]
-Shekara: [release year or BA A GANE BA]
-Babban Jarumi: [lead actor or Ban gane ba]
-Tabbaci: [0-100]%
-
-For payment proof, return exactly:
-Shedar biya na kudi'''
-
-    with open(image_path, "rb") as image_file:
-        image_data = image_file.read()
-    if not image_data:
-        raise RuntimeError("GEMINI_IMAGE_INPUT_EMPTY")
-    body = {
-        "contents": [{"role": "user", "parts": [
-            {"text": prompt},
-            {"inline_data": {"mime_type": mime_type or "image/jpeg",
-                             "data": base64.b64encode(image_data).decode("ascii")}}
-        ]}],
-        "generationConfig": {"temperature": 0.0, "maxOutputTokens": 500}
-    }
-
-    last_error = None
-    for api_number, (api_id, api_name, api_key) in enumerate(api_rows, start=1):
-        clip2_touch_api(api_id)
-        clip2_gemini_task_status(task_id, api_number, api_started=True)
-        candidates = []
-        failures = []
-        for pass_number in (1, 2):
-            for model_index, model_name in enumerate(GEMINI_MODELS, start=1):
-                model_lock = _BOT2_MODEL_LOCKS.setdefault(model_name, threading.Lock())
-                with model_lock:
-                    try:
-                        url = ("https://generativelanguage.googleapis.com/v1beta/models/"
-                               + model_name + ":generateContent")
-                        response = requests.post(
-                            url,
-                            headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
-                            json=body,
-                            timeout=(20, 240)
-                        )
-                        if response.status_code != 200:
-                            detail = response.text[:900]
-                            failures.append(f"{model_name}: HTTP {response.status_code}: {detail}")
-                            clip2_gemini_task_status(task_id, api_number, pass_number,
-                                                     model_index, model_name, "❌ API error")
-                            continue
-                        data = response.json()
-                        response_candidates = data.get("candidates") or []
-                        if not response_candidates:
-                            failures.append(f"{model_name}: NO_CANDIDATES")
-                            clip2_gemini_task_status(task_id, api_number, pass_number,
-                                                     model_index, model_name, "📝 Babu amsa")
-                            continue
-                        parts = response_candidates[0].get("content", {}).get("parts", [])
-                        answer = "\n".join(part.get("text", "") for part in parts if part.get("text")).strip()
-                        if not answer:
-                            failures.append(f"{model_name}: EMPTY_RESPONSE")
-                            continue
-                        parsed = clip2_parse_image_answer(answer)
-                        parsed["model"] = model_name
-                        candidates.append(parsed)
-                        clip2_gemini_task_status(task_id, api_number, pass_number,
-                                                 model_index, model_name, "🟡 Amsa ta zo")
-                        if parsed["result_type"] == "payment_proof":
-                            clip2_gemini_task_status(task_id, api_number, task_complete=True)
-                            return ("Shedar biya na kudi", "", "", model_name, "", "payment_proof")
-                        if (parsed["title"] != "BA A GANE BA" and parsed["year"]
-                                and parsed["confidence"] >= 85):
-                            clip2_gemini_task_status(task_id, api_number, task_complete=True)
-                            return (parsed["title"], parsed["year"], parsed["actor"],
-                                    model_name, parsed["company"], "movie_identification")
-                        key = clip2_image_candidate_key(parsed)
-                        for previous in candidates[:-1]:
-                            if key == clip2_image_candidate_key(previous) and parsed["title"] != "BA A GANE BA":
-                                clip2_gemini_task_status(task_id, api_number, task_complete=True)
-                                return (parsed["title"], parsed["year"] or previous["year"],
-                                        parsed["actor"] if parsed["actor"] != "Ban gane ba" else previous["actor"],
-                                        previous["model"] + "+" + model_name,
-                                        parsed["company"], "movie_identification")
-                    except requests.exceptions.RequestException as error:
-                        last_error = error
-                        failures.append(f"{model_name}: {error}")
-                        clip2_gemini_task_status(task_id, api_number, pass_number,
-                                                 model_index, model_name, "⏳ Network/timeout")
-                    except Exception as error:
-                        last_error = error
-                        failures.append(f"{model_name}: {error}")
-                        clip2_gemini_task_status(task_id, api_number, pass_number,
-                                                 model_index, model_name, "❓ Error")
-        # Image identification is best-effort: after both full passes, return
-        # the strongest structured visual answer instead of disabling an API
-        # merely because the image has limited evidence or models disagree.
-        if candidates:
-            best = max(candidates, key=lambda item: item.get("confidence", 0))
-            if best.get("result_type") == "payment_proof":
-                clip2_gemini_task_status(task_id, api_number, task_complete=True)
-                return ("Shedar biya na kudi", "", "", best["model"], "", "payment_proof")
-            clip2_gemini_task_status(task_id, api_number, task_complete=True)
-            return (best.get("title") or "BA A GANE BA",
-                    best.get("year") or "",
-                    best.get("actor") or "Ban gane ba",
-                    best["model"], best.get("company") or "Babu",
-                    "movie_identification")
-
-        reason = (f"Two full image-model passes failed. {len(candidates)} candidates. "
-                  + " | ".join(failures[-8:]))
-        clip2_set_api_off(api_id, reason)
-        clip2_gemini_task_status(task_id, api_number, api_off=True)
-
-    raise Bot2AllApisExhausted("ALL_DATABASE_APIS_EXHAUSTED_FOR_IMAGE: " + str(last_error or "No accepted image result"))
-
-
-def clip2_process_image_task(task_id, user_id, payload, pyro_message,
-                             chat_id, message_id, user_name, monitor_id):
-    'Process exactly one Telegram image through the existing Pyrogram/Gemini stack.'
-    media, mime_type, image_size = clip2_verify_image(
-        pyro_message, chat_id, message_id, payload
-    )
-    clip2_save_payload(task_id, user_id, {
-        "bot2_media_type": "image", "bot2_file_id": media.file_id,
-        "bot2_file_unique_id": getattr(media, "file_unique_id", None),
-        "bot2_file_size": image_size, "bot2_source_verified": True,
-        "bot2_verified_user_id": user_id, "bot2_verified_chat_id": chat_id,
-        "bot2_verified_message_id": message_id, "bot2_image_mime_type": mime_type
-    })
-    image_path = clip2_image_cache_path(task_id, mime_type)
-    os.makedirs(os.path.dirname(image_path), exist_ok=True)
-    if not (os.path.isfile(image_path) and os.path.getsize(image_path) > 0):
-        clip2_set_status(task_id, user_id, "downloading")
-        partial_path = image_path + ".part"
-        try:
-            if os.path.exists(partial_path):
-                os.remove(partial_path)
-        except OSError:
-            pass
-        clip2_admin_debug(task_id, user_name, user_id, "IMAGE DOWNLOAD START",
-                          "Ana sauke hoto guda daya ta Bot 2 Pyrogram engine da yake amfani da shi wajen video.", monitor_id)
-        downloaded = bot2_pyro_run_async(
-            bot2_pyro_download(pyro_message, partial_path, None, None),
-            timeout=BOT2_MAX_DOWNLOAD_SECONDS
-        )
-        if not downloaded or not os.path.isfile(downloaded) or os.path.getsize(downloaded) <= 0:
-            raise RuntimeError("BOT2_PYROGRAM_IMAGE_DOWNLOAD_FAILED")
-        if os.path.getsize(downloaded) > BOT2_MAX_IMAGE_SIZE:
-            raise RuntimeError("IMAGE_EXCEEDS_50MB: " + clip2_size(os.path.getsize(downloaded)))
-        os.replace(downloaded, image_path)
-    if int(payload.get("bot2_artifacts_user_id", user_id)) != user_id:
-        raise RuntimeError("PERSISTED_IMAGE_USER_ID_MISMATCH")
-    clip2_save_payload(task_id, user_id, {
-        "bot2_image_download_completed": True,
-        "bot2_image_path": image_path,
-        "bot2_image_bytes": os.path.getsize(image_path),
-        "bot2_artifacts_task_id": task_id,
-        "bot2_artifacts_user_id": user_id
-    })
-    clip2_set_status(task_id, user_id, "identifying")
-    title, year, actor, model, company, result_type = clip2_gemini_identify_image(
-        image_path, mime_type, task_id, user_name, user_id, monitor_id
-    )
-    clip2_save_result(
-        task_id, user_id, title, year, actor, model, 0,
-        dubbing_company=company, media_type="image", result_type=result_type
-    )
-    if result_type == "payment_proof":
-        summary = "Shedar biya na kudi"
-    else:
-        summary = (f"Sunan Kamfani: {company or 'Babu'}\n"
-                   f"Sunan Fim: {title}\nShekara: {year or 'BA A GANE BA'}\n"
-                   f"Babban Jarumi: {actor}")
-    clip2_admin_debug(task_id, user_name, user_id, "IMAGE IDENTIFICATION COMPLETED",
-                      "✅ An ajiye amsar hoton a result_json.\n\n" + summary +
-                      f"\n\nModel: {model}\nMedia: IMAGE", monitor_id)
-    clip2_admin_send("🎉 BOT 2 — IMAGE TASK COMPLETED\n"
-                     f"User: {user_name}\nTask: {task_id}\n\n{summary}\n\n"
-                     f"Model: {model}\nDatabase: SAVED")
-    shutil.rmtree(clip2_review_frames_dir(task_id), ignore_errors=True)
-
 
 
 # ============================================================
