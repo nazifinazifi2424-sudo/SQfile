@@ -2471,7 +2471,14 @@ def clip2_verify_image(pyro_message, chat_id, message_id, payload):
     expected_unique = str(payload.get("file_unique_id") or "")
     actual_unique = str(getattr(media, "file_unique_id", "") or "")
     if expected_unique and actual_unique and expected_unique != actual_unique:
-        raise RuntimeError("TELEGRAM_FILE_UNIQUE_ID_MISMATCH")
+        # Bot 1 may forward/re-send the image into CLIP_CHANNEL_VIDEO.
+        # The exact source chat_id/message_id is already verified above.
+        # Do not block image download on an optional cross-bot media ID.
+        BOT2_LOGGER.warning(
+            "IMAGE_FILE_UNIQUE_ID_DIFFERENT_BUT_SOURCE_MESSAGE_VERIFIED | "
+            "chat_id=%s message_id=%s expected=%s actual=%s",
+            chat_id, message_id, expected_unique, actual_unique
+        )
     if not getattr(media, "file_id", None):
         raise RuntimeError("PYROGRAM_FILE_ID_MISSING")
     return media, mime, size
