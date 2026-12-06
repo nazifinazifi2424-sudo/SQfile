@@ -2633,10 +2633,39 @@ Shedar biya na kudi'''
                             timeout=(20, 240)
                         )
                         if response.status_code != 200:
-                            detail = response.text[:900]
-                            failures.append(f"{model_name}: HTTP {response.status_code}: {detail}")
-                            clip2_gemini_task_status(task_id, api_number, pass_number,
-                                                     model_index, model_name, "❌ API error")
+                            try:
+                                error_data = response.json()
+                                detail = error_data.get("error", {}).get(
+                                    "message", response.text[:900]
+                                )
+                            except Exception:
+                                detail = response.text[:900]
+
+                            category = clip2_gemini_error_category(
+                                response.status_code, detail
+                            )
+                            status_map = {
+                                "GOOGLE_SERVER_OVERLOAD_OR_CONGESTION": "❌ Cunkoso 😔",
+                                "QUOTA_OR_RATE_LIMIT": "🚫 An cinye limit 😓",
+                                "NETWORK_TIMEOUT": "⏳ Timeout",
+                                "MODEL_UNAVAILABLE_OR_REMOVED": "⚠️ Model babu shi",
+                                "BAD_REQUEST_OR_UNSUPPORTED_MODEL": "⚠️ Unsupported",
+                                "API_KEY_OR_PERMISSION_ERROR": "🔑❌ API permission",
+                                "NETWORK_CONNECTION_ERROR": "🌐❌ Network",
+                                "CLIENT_OR_RESPONSE_ERROR": "❓ Sauran error",
+                                "UNKNOWN_API_ERROR": "❓ Sauran error",
+                            }
+                            failure_status = status_map.get(
+                                category, "❓ Sauran error"
+                            )
+                            failures.append(
+                                f"{model_name}: HTTP {response.status_code} "
+                                f"[{category}]: {detail}"
+                            )
+                            clip2_gemini_task_status(
+                                task_id, api_number, pass_number,
+                                model_index, model_name, failure_status
+                            )
                             continue
                         data = response.json()
                         response_candidates = data.get("candidates") or []
