@@ -1414,7 +1414,8 @@ def clip2_save_result(
     frame_count,
     dubbing_company=None,
     media_type="video",
-    result_type="movie_identification"
+    result_type="movie_identification",
+    image_match_type=None
 ):
 
     conn = clip2_db()
@@ -1437,6 +1438,7 @@ def clip2_save_result(
             "dubbing_company": dubbing_company or "",
             "media_type": media_type,
             "result_type": result_type,
+            "image_match_type": image_match_type or "",
             "identified_at": datetime.now(
                 timezone.utc
             ).isoformat()
@@ -2490,18 +2492,14 @@ def clip2_image_cache_path(task_id, mime_type="image/jpeg"):
 
 
 def clip2_parse_image_answer(answer):
-    'Parse only the compact image-system response agreed with the user.'
+    'Parse strict image identification fields without forcing an unsupported movie answer.'
     text = str(answer or "").strip()
     compact = re.sub(r"[.!*_`\s]+", " ", text).strip().lower()
-    payment_markers = (
-        "shedar biya na kudi", "payment proof", "payment receipt",
-        "image type payment proof", "type payment proof"
-    )
     if compact in {"shedar biya na kudi", "payment proof", "payment receipt"}:
         return {
             "result_type": "payment_proof", "title": "Shedar biya na kudi",
-            "year": "", "actor": "", "company": "", "confidence": 100,
-            "raw": text
+            "year": "", "actor": "", "company": "", "image_match_type": "",
+            "confidence": 100, "raw": text
         }
 
     aliases = {
@@ -2510,7 +2508,11 @@ def clip2_parse_image_answer(answer):
         "title": "title", "shekara": "year", "release year": "year",
         "year": "year", "babban jarumi": "actor", "lead actor": "actor",
         "main actor": "actor", "actor": "actor", "tabbaci": "confidence",
-        "confidence": "confidence"
+        "confidence": "confidence", "nau'in ganowa": "match_type",
+        "image match type": "match_type", "match type": "match_type",
+        "matsayin ganowa": "identification_status",
+        "identification status": "identification_status",
+        "dalilin ganowa": "evidence", "visual evidence": "evidence"
     }
     fields = {}
     for line in text.splitlines():
@@ -2520,12 +2522,13 @@ def clip2_parse_image_answer(answer):
         field = aliases.get(key.strip().lower().strip("*# "))
         if field and value.strip():
             fields[field] = value.strip().strip("*# `")
+
     title = fields.get("title", "").strip()
-    year_raw = fields.get("year", "").strip()
-    year_match = re.search(r"\b(19|20)\d{2}\b", year_raw)
+    year_match = re.search(r"\b(19|20)\d{2}\b", fields.get("year", ""))
     year = year_match.group(0) if year_match else ""
     actor = fields.get("actor", "Ban gane ba").strip() or "Ban gane ba"
     company = fields.get("company", "Babu").strip() or "Babu"
+
     company_key = re.sub(r"[^a-z0-9]+", "", company.lower())
     canonical_company = "Babu"
     for known_company in BOT2_IMAGE_COMPANIES:
@@ -2534,25 +2537,53 @@ def clip2_parse_image_answer(answer):
             canonical_company = known_company
             break
     company = canonical_company
+
     confidence_match = re.search(r"(\d{1,3})", fields.get("confidence", ""))
     confidence = min(100, int(confidence_match.group(1))) if confidence_match else 0
-    if not title or len(title) > 160:
+    unknown_titles = {
+        "", "unknown", "unknown movie", "not sure", "uncertain",
+        "ba a tabbatar ba", "ba a gane ba", "babu", "none", "n/a"
+    }
+    status = fields.get("identification_status", "").strip().lower()
+    declared_match_type = fields.get("match_type", "").strip().lower()
+    explicit_identified = status in {"identified", "eh", "yes", "tabbatacce"}
+    explicit_unknown = not explicit_identified or status in {
+        "ba a gane ba", "ba a tabbatar ba", "unknown", "not identified",
+        "unidentified", "no", "no_match", "not sure"
+    }
+    if title.lower() in unknown_titles or len(title) > 160 or explicit_unknown:
         title = "BA A GANE BA"
-    if title.lower() in {"unknown", "unknown movie", "not sure", "uncertain", "ba a tabbatar ba"}:
-        title = "BA A GANE BA"
+
     if actor.lower() in {"unknown", "uncertain", "n/a", "none", "ba a tabbatar ba"}:
         actor = "Ban gane ba"
-    return {
-        "result_type": "movie_identification", "title": title,
-        "year": year, "actor": actor, "company": company,
-        "confidence": confidence, "raw": text
-    }
 
+    if (company != "Babu" and title != "BA A GANE BA"
+            and declared_match_type == "localized_company_title"):
+        match_type = "localized_company_title"
+        year = ""
+    elif (title != "BA A GANE BA" and year
+          and company == "Babu"
+          and declared_match_type == "original_movie_title"):
+        match_type = "original_movie_title"
+    else:
+        match_type = "not_identified"
+        title = "BA A GANE BA"
+        year = ""
+        actor = "Ban gane ba"
+        company = "Babu"
+
+    return {
+        "result_type": "movie_identification" if match_type != "not_identified" else "movie_not_identified",
+        "title": title, "year": year, "actor": actor, "company": company,
+        "image_match_type": match_type, "confidence": confidence,
+        "evidence": fields.get("evidence", ""), "raw": text
+    }
 
 def clip2_image_candidate_key(candidate):
     norm = lambda value: re.sub(r"[^a-z0-9]+", " ", str(value or "").lower()).strip()
-    return (candidate.get("result_type"), norm(candidate.get("title")),
-            norm(candidate.get("company")))
+    return (candidate.get("result_type"), candidate.get("image_match_type"),
+            norm(candidate.get("title")), norm(candidate.get("company")),
+            str(candidate.get("year") or ""))
 
 
 def clip2_gemini_identify_image(image_path, mime_type, task_id, user_name, user_id, monitor_id):
@@ -2563,39 +2594,72 @@ def clip2_gemini_identify_image(image_path, mime_type, task_id, user_name, user_
     if not api_rows:
         raise Bot2AllApisExhausted("NO_ENABLED_API_KEYS_IN_APIS_TABLE")
 
-    company_list = "\n".join("- " + name for name in BOT2_IMAGE_COMPANIES)
-    prompt = f'''You are an expert movie-image identification assistant. Analyze the SINGLE supplied image carefully. It may be a movie poster, a cast collage, a single actor poster/photo, a movie scene/screenshot, a dubbed Hausa movie poster, a social-media screenshot, or a payment receipt.
+    company_list = "\\n".join("- " + name for name in BOT2_IMAGE_COMPANIES)
+    prompt = f'''You are an expert movie-image identification assistant. Carefully inspect the SINGLE supplied image. It may be a movie poster, cast collage, actor image, a genuine movie scene/screenshot, a social-media screenshot, or a payment receipt.
 
 FIRST classify the image:
-1) PAYMENT PROOF: If it is a bank/payment transaction receipt or payment confirmation, output exactly this one line and nothing else: Shedar biya na kudi
-2) MOVIE IMAGE: If it is a movie poster, movie scene, actor image, or screenshot containing movie imagery, identify the movie and return the four fields below.
+1) PAYMENT PROOF: If it is a bank/payment transaction receipt or payment confirmation, output exactly: Shedar biya na kudi
+2) MOVIE IMAGE: Continue with the strict rules below.
 
-NIGERIAN DUBBING COMPANY LOGO RULES:
-The following are the user's Nigerian Hausa dubbing-company names. Match a logo carefully by its actual design, emblem, and readable/abbreviated name; do not classify a foreign film production company/studio logo as one of these Nigerian dubbing companies:
+NIGERIAN HAUSA DUBBING COMPANY LIST:
 {company_list}
 
-- If the image clearly carries the logo of one of the listed Nigerian dubbing companies, output that company's name under Sunan Kamfani. Read the movie title printed by that dubbing company and use that localized/dubbed title as Sunan Fim. DO NOT search for, translate into, or return the foreign/original movie title in this case.
-- If the logo belongs to a foreign production company/studio, it is NOT a Nigerian dubbing-company logo. Continue identifying the movie's original title from the poster, actors, scene, and other evidence.
-- If no listed Nigerian dubbing-company logo is present, or the logo cannot confidently be matched to the list, continue identifying the movie's original title. Do not stop at saying the company is unknown.
-- Never guess that a logo is a dubbing company merely because it appears on a poster. The list above is the only list of Nigerian dubbing companies for this task.
+STRICT TWO-PATH MOVIE IDENTIFICATION — DO NOT MIX THE PATHS:
 
-MOVIE IDENTIFICATION:
-- For a multi-actor poster, inspect all visible actors, composition, title text, and artwork.
-- For a single-actor image, identify the actor and determine whether it is a poster, promotional image, or movie scene.
-- For a scene/screenshot without a poster, use faces, costumes, setting, props, and known movie scenes to identify the film. Make your best evidence-based attempt even when the image contains limited clues.
-- Read movie titles in Hausa, English, or other visible languages accurately. Do not confuse a social-media username, watermark, creator logo, editing-app logo, or unrelated branding with a movie title.
-- Determine the actual release year. Do not confuse poster/trailer announcement dates or future scheduled dates with the release year. If not verifiable, use BA A GANE BA.
-- Give the best-known lead actor. If you cannot identify the lead actor, use exactly Ban gane ba.
-- Never invent a title, year, actor, or company. If the movie cannot be identified, use BA A GANE BA for the title and year, and Ban gane ba for the actor.
+PATH A — A LISTED HAUSA DUBBING COMPANY IS CLEARLY IDENTIFIED:
+- Use this path only when the actual logo/name of one listed Nigerian dubbing company is clearly visible and confidently recognizable.
+- Read the movie title printed by that company. Return that localized/Hausa title and exact company name.
+- Do NOT search for or return the foreign/original title.
+- Release year is NOT REQUIRED and MUST be: BA A BUƘATA BA.
+- Do not infer a company from a random logo, watermark, social account, or foreign production studio.
+- The exact company must be one of the listed companies.
 
-Return ONLY one of these formats, with no explanation:
+PATH B — NO LISTED HAUSA DUBBING COMPANY IS CLEARLY IDENTIFIED:
+- Identify the ORIGINAL movie title, not a Hausa localized title.
+- Release year is MANDATORY. Return it only when supported by reliable recognition.
+- Use actor faces, cast combinations, costumes, location, props, poster layout, scene composition, and known movie scenes.
+- If the image is a screenshot from a scene rather than a poster, inspect it carefully and try to identify the actual film and visible/known actors.
+- A poster or screenshot with insufficient identifying evidence is NOT permission to guess.
 
-For a movie image:
-Sunan Kamfani: [one exact listed company name, or Babu]
-Sunan Fim: [movie title]
-Shekara: [release year or BA A GANE BA]
-Babban Jarumi: [lead actor or Ban gane ba]
+NO-FORCED-ANSWER / INSUFFICIENT-EVIDENCE RULE:
+- If the image is too blurred, cropped, generic, lacks recognizable faces/logos/title/clues, or you cannot confidently identify the movie, return BA A GANE BA.
+- Never invent or force a movie title, company, year, or actor.
+- A random person, generic scenery, creator caption, social-media text, TikTok username, watermark, AI-generated label, or unrelated logo is not proof of movie identity.
+- If no listed company is recognized, company must be Babu.
+- For an unidentified image, title and year must both be BA A GANE BA; actor must be Ban gane ba; company must be Babu.
+- If the listed dubbing company is clearly recognized and its printed movie title is readable, PATH A applies even if release year is unknown.
+
+Return ONLY one of these formats:
+
+For a clearly identified Hausa dubbing-company title:
+Nau'in Ganowa: localized_company_title
+Matsayin Ganowa: IDENTIFIED
+Sunan Kamfani: [one exact listed company name]
+Sunan Fim: [exact localized title printed by that company]
+Shekara: BA A BUƘATA BA
+Babban Jarumi: [actor if known, otherwise Ban gane ba]
 Tabbaci: [0-100]%
+Dalilin Ganowa: [brief visible evidence]
+
+For an identified original movie:
+Nau'in Ganowa: original_movie_title
+Matsayin Ganowa: IDENTIFIED
+Sunan Kamfani: Babu
+Sunan Fim: [original movie title]
+Shekara: [verified release year]
+Babban Jarumi: [lead actor if known, otherwise Ban gane ba]
+Tabbaci: [0-100]%
+Dalilin Ganowa: [brief visual evidence]
+
+For an image that cannot be identified:
+Nau'in Ganowa: not_identified
+Matsayin Ganowa: BA A GANE BA
+Sunan Kamfani: Babu
+Sunan Fim: BA A GANE BA
+Shekara: BA A GANE BA
+Babban Jarumi: Ban gane ba
+Tabbaci: [0-100]%
+Dalilin Ganowa: [state which identifying evidence is missing]
 
 For payment proof, return exactly:
 Shedar biya na kudi'''
@@ -2686,20 +2750,35 @@ Shedar biya na kudi'''
                                                  model_index, model_name, "🟡 Amsa ta zo")
                         if parsed["result_type"] == "payment_proof":
                             clip2_gemini_task_status(task_id, api_number, task_complete=True)
-                            return ("Shedar biya na kudi", "", "", model_name, "", "payment_proof")
-                        if (parsed["title"] != "BA A GANE BA" and parsed["year"]
+                            return ("Shedar biya na kudi", "", "", model_name, "", "payment_proof", "")
+                        if (parsed["image_match_type"] == "localized_company_title"
+                                and parsed["title"] != "BA A GANE BA"
+                                and parsed["company"] in BOT2_IMAGE_COMPANIES
                                 and parsed["confidence"] >= 85):
                             clip2_gemini_task_status(task_id, api_number, task_complete=True)
+                            return (parsed["title"], "", parsed["actor"],
+                                    model_name, parsed["company"], "movie_identification",
+                                    "localized_company_title")
+                        if (parsed["image_match_type"] == "original_movie_title"
+                                and parsed["title"] != "BA A GANE BA"
+                                and parsed["year"] and parsed["confidence"] >= 85):
+                            clip2_gemini_task_status(task_id, api_number, task_complete=True)
                             return (parsed["title"], parsed["year"], parsed["actor"],
-                                    model_name, parsed["company"], "movie_identification")
+                                    model_name, "Babu", "movie_identification",
+                                    "original_movie_title")
                         key = clip2_image_candidate_key(parsed)
                         for previous in candidates[:-1]:
-                            if key == clip2_image_candidate_key(previous) and parsed["title"] != "BA A GANE BA":
+                            if (key == clip2_image_candidate_key(previous)
+                                    and parsed["title"] != "BA A GANE BA"
+                                    and parsed["image_match_type"] in {
+                                        "localized_company_title", "original_movie_title"
+                                    }):
                                 clip2_gemini_task_status(task_id, api_number, task_complete=True)
                                 return (parsed["title"], parsed["year"] or previous["year"],
                                         parsed["actor"] if parsed["actor"] != "Ban gane ba" else previous["actor"],
                                         previous["model"] + "+" + model_name,
-                                        parsed["company"], "movie_identification")
+                                        parsed["company"], "movie_identification",
+                                        parsed["image_match_type"])
                     except requests.exceptions.RequestException as error:
                         last_error = error
                         failures.append(f"{model_name}: {error}")
@@ -2717,20 +2796,33 @@ Shedar biya na kudi'''
             best = max(candidates, key=lambda item: item.get("confidence", 0))
             if best.get("result_type") == "payment_proof":
                 clip2_gemini_task_status(task_id, api_number, task_complete=True)
-                return ("Shedar biya na kudi", "", "", best["model"], "", "payment_proof")
-            clip2_gemini_task_status(task_id, api_number, task_complete=True)
-            return (best.get("title") or "BA A GANE BA",
-                    best.get("year") or "",
-                    best.get("actor") or "Ban gane ba",
-                    best["model"], best.get("company") or "Babu",
-                    "movie_identification")
+                return ("Shedar biya na kudi", "", "", best["model"], "", "payment_proof", "")
+            if (best.get("image_match_type") == "localized_company_title"
+                    and best.get("title") != "BA A GANE BA"
+                    and best.get("company") in BOT2_IMAGE_COMPANIES
+                    and best.get("confidence", 0) >= 85):
+                clip2_gemini_task_status(task_id, api_number, task_complete=True)
+                return (best["title"], "", best.get("actor") or "Ban gane ba",
+                        best["model"], best["company"], "movie_identification",
+                        "localized_company_title")
+            if (best.get("image_match_type") == "original_movie_title"
+                    and best.get("title") != "BA A GANE BA"
+                    and best.get("year") and best.get("confidence", 0) >= 85):
+                clip2_gemini_task_status(task_id, api_number, task_complete=True)
+                return (best["title"], best["year"], best.get("actor") or "Ban gane ba",
+                        best["model"], "Babu", "movie_identification",
+                        "original_movie_title")
 
         reason = (f"Two full image-model passes failed. {len(candidates)} candidates. "
                   + " | ".join(failures[-8:]))
         clip2_set_api_off(api_id, reason)
         clip2_gemini_task_status(task_id, api_number, api_off=True)
 
-    raise Bot2AllApisExhausted("ALL_DATABASE_APIS_EXHAUSTED_FOR_IMAGE: " + str(last_error or "No accepted image result"))
+    # All configured APIs/models were tried, but none produced a supported identity.
+    # This is a valid no-result outcome, not an infrastructure/API failure.
+    clip2_gemini_task_status(task_id, 1, task_complete=True)
+    return ("BA A GANE BA", "", "Ban gane ba", " + ".join(GEMINI_MODELS),
+            "Babu", "movie_not_identified", "not_identified")
 
 
 def clip2_process_image_task(task_id, user_id, payload, pyro_message,
@@ -2777,19 +2869,30 @@ def clip2_process_image_task(task_id, user_id, payload, pyro_message,
         "bot2_artifacts_user_id": user_id
     })
     clip2_set_status(task_id, user_id, "identifying")
-    title, year, actor, model, company, result_type = clip2_gemini_identify_image(
+    title, year, actor, model, company, result_type, image_match_type = clip2_gemini_identify_image(
         image_path, mime_type, task_id, user_name, user_id, monitor_id
     )
     clip2_save_result(
         task_id, user_id, title, year, actor, model, 0,
-        dubbing_company=company, media_type="image", result_type=result_type
+        dubbing_company=company, media_type="image", result_type=result_type,
+        image_match_type=image_match_type
     )
     if result_type == "payment_proof":
         summary = "Shedar biya na kudi"
-    else:
-        summary = (f"Sunan Kamfani: {company or 'Babu'}\n"
-                   f"Sunan Fim: {title}\nShekara: {year or 'BA A GANE BA'}\n"
+    elif result_type == "movie_not_identified":
+        summary = ("🛑 BA A GANE FIM ƊIN A WANNAN HOTON BA\\n"
+                   "Sunan Kamfani: Babu\\nSunan Fim: BA A GANE BA\\n"
+                   "Shekara: BA A GANE BA\\nBabban Jarumi: Ban gane ba\\n"
+                   "Dalili: Babu isassun alamomin da za su tabbatar da fim ɗin.")
+    elif image_match_type == "localized_company_title":
+        summary = (f"Nau'in Amsa: SUNAN KAMFANI\\n"
+                   f"Sunan Kamfani: {company}\\nSunan Fim: {title}\\n"
+                   "Shekara: BA A BUƘATA BA\\n"
                    f"Babban Jarumi: {actor}")
+    else:
+        summary = (f"Nau'in Amsa: ASALIN SUNAN FIM\\n"
+                   f"Sunan Kamfani: Babu\\nSunan Fim: {title}\\n"
+                   f"Shekara: {year}\\nBabban Jarumi: {actor}")
     clip2_admin_debug(task_id, user_name, user_id, "IMAGE IDENTIFICATION COMPLETED",
                       "✅ An ajiye amsar hoton a result_json.\n\n" + summary +
                       f"\n\nModel: {model}\nMedia: IMAGE", monitor_id)
