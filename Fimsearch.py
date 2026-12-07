@@ -2678,11 +2678,13 @@ Shedar biya na kudi'''
     }
 
     last_error = None
+    any_valid_model_response = False
     for api_number, (api_id, api_name, api_key) in enumerate(api_rows, start=1):
         clip2_touch_api(api_id)
         clip2_gemini_task_status(task_id, api_number, api_started=True)
         candidates = []
         failures = []
+        api_had_valid_model_response = False
         for pass_number in (1, 2):
             for model_index, model_name in enumerate(GEMINI_MODELS, start=1):
                 model_lock = _BOT2_MODEL_LOCKS.setdefault(model_name, threading.Lock())
@@ -2745,6 +2747,8 @@ Shedar biya na kudi'''
                             continue
                         parsed = clip2_parse_image_answer(answer)
                         parsed["model"] = model_name
+                        api_had_valid_model_response = True
+                        any_valid_model_response = True
                         candidates.append(parsed)
                         clip2_gemini_task_status(task_id, api_number, pass_number,
                                                  model_index, model_name, "🟡 Amsa ta zo")
@@ -2813,13 +2817,26 @@ Shedar biya na kudi'''
                         best["model"], "Babu", "movie_identification",
                         "original_movie_title")
 
-        reason = (f"Two full image-model passes failed. {len(candidates)} candidates. "
-                  + " | ".join(failures[-8:]))
-        clip2_set_api_off(api_id, reason)
-        clip2_gemini_task_status(task_id, api_number, api_off=True)
+        # Do not disable an API merely because the image could not be identified.
+        # A valid HTTP 200 model response means Gemini processed the image; an
+        # uncertain/no-match answer is a movie-identification outcome, not an API error.
+        # Only transport/HTTP failures with no usable model response are technical.
+        if not api_had_valid_model_response:
+            last_error = (
+                f"IMAGE_API_NO_VALID_MODEL_RESPONSE | API={api_name or api_id} | "
+                + " | ".join(failures[-8:])
+            )
+            BOT2_LOGGER.warning("%s", last_error)
 
-    # All configured APIs/models were tried, but none produced a supported identity.
-    # This is a valid no-result outcome, not an infrastructure/API failure.
+    # If every configured API/model failed technically, do NOT report
+    # movie_not_identified. Raise into the existing technical retry/requeue path.
+    if not any_valid_model_response:
+        raise Bot2AllApisExhausted(
+            "IMAGE_GEMINI_API_TECHNICAL_FAILURE: "
+            + str(last_error or "No valid Gemini model response")
+        )
+
+    # Gemini successfully processed the image but could not identify a supported movie.
     clip2_gemini_task_status(task_id, 1, task_complete=True)
     return ("BA A GANE BA", "", "Ban gane ba", " + ".join(GEMINI_MODELS),
             "Babu", "movie_not_identified", "not_identified")
