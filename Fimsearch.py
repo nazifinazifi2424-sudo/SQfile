@@ -338,6 +338,144 @@ chat_conn.close()
 
 print("✅ ALL CHAT DATABASE TABLES CREATED SUCCESSFULLY")
 
+# ============================================================
+# PERSISTENT THREAD-LOCAL DATABASE CONNECTION + CONNECT RETRIES
+# Connection is opened lazily, reused by the same thread, and replaced only
+# when closed/invalid. Ten connection attempts are made per cycle, 4s apart.
+# ============================================================
+try:
+    import time as _db_retry_time
+    import threading as _db_retry_threading
+except Exception:
+    pass
+
+_DB_RETRY_LOCAL = globals().setdefault("_DB_RETRY_LOCAL", _db_retry_threading.local())
+
+
+class _PersistentDBCursor:
+    def __init__(self, raw):
+        self._raw = raw
+
+    def execute(self, *args, **kwargs):
+        try:
+            return self._raw.execute(*args, **kwargs)
+        except Exception as exc:
+            _db_retry_admin_notice(
+                f"SQL execution error: {type(exc).__name__}: {exc}"
+            )
+            raise
+
+    def executemany(self, *args, **kwargs):
+        try:
+            return self._raw.executemany(*args, **kwargs)
+        except Exception as exc:
+            _db_retry_admin_notice(
+                f"SQL batch error: {type(exc).__name__}: {exc}"
+            )
+            raise
+
+    def callproc(self, *args, **kwargs):
+        try:
+            return self._raw.callproc(*args, **kwargs)
+        except Exception as exc:
+            _db_retry_admin_notice(
+                f"SQL procedure error: {type(exc).__name__}: {exc}"
+            )
+            raise
+
+    def __getattr__(self, name):
+        return getattr(self._raw, name)
+
+
+class _PersistentDBConnection:
+    def __init__(self, raw):
+        self._raw = raw
+
+    def cursor(self, *args, **kwargs):
+        return _PersistentDBCursor(self._raw.cursor(*args, **kwargs))
+
+    def close(self):
+        # Keep the thread's connection alive for reuse.
+        return None
+
+    def invalidate(self):
+        try:
+            self._raw.close()
+        except Exception:
+            pass
+
+    def __getattr__(self, name):
+        return getattr(self._raw, name)
+
+
+def _db_retry_admin_notice(message):
+    try:
+        _db_logger = globals().get("logging")
+        if _db_logger:
+            _db_logger.error("DATABASE CONNECTION ERROR | %s", str(message)[:1200])
+        _db_bot = globals().get("bot")
+        _db_admin = globals().get("ADMIN_ID")
+        if _db_bot and _db_admin:
+            _db_bot.send_message(int(_db_admin),
+                "🔴 DATABASE CONNECTION ERROR\n"
+                "━━━━━━━━━━━━━━━━━━━━\n"
+                f"{str(message)[:2500]}\n"
+                "Retry: 1/10 cycle; interval 4 seconds.")
+    except Exception:
+        pass
+
+
+def _db_get_persistent_connection(_original_connect):
+    cached = getattr(_DB_RETRY_LOCAL, "connection", None)
+    if cached is not None:
+        try:
+            if not getattr(cached._raw, "closed", 0):
+                return cached
+        except Exception:
+            pass
+        try:
+            cached.invalidate()
+        except Exception:
+            pass
+        _DB_RETRY_LOCAL.connection = None
+
+    cycle = 0
+    while True:
+        cycle += 1
+        for attempt in range(1, 11):
+            try:
+                raw = _original_connect()
+                wrapped = _PersistentDBConnection(raw)
+                _DB_RETRY_LOCAL.connection = wrapped
+                return wrapped
+            except Exception as exc:
+                _db_retry_admin_notice(
+                    f"Connection attempt {attempt}/10; cycle {cycle}. "
+                    f"{type(exc).__name__}: {exc}"
+                )
+                if attempt < 10:
+                    _db_retry_time.sleep(4)
+        # After ten failures, start a fresh cycle and therefore request a
+        # completely new connection object again; continue until connected.
+        _db_retry_admin_notice(
+            f"An kasa samun DB connection sau 10. Za a fara sabon cycle."
+        )
+
+
+def _install_persistent_db_wrapper(function_name):
+    current = globals().get(function_name)
+    if not callable(current) or getattr(current, "_persistent_retry_wrapper", False):
+        return
+    def _wrapped_connection():
+        return _db_get_persistent_connection(current)
+    _wrapped_connection._persistent_retry_wrapper = True
+    _wrapped_connection._original_connection_function = current
+    globals()[function_name] = _wrapped_connection
+
+_install_persistent_db_wrapper("get_all_chat_db_conn")
+_install_persistent_db_wrapper("get_conn")
+
+
 
 
 # ============================================================
@@ -394,6 +532,26 @@ bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML", threaded=True)
 # CLIP_CHANNEL_VIDEO VARIABLE REMAINS UNCHANGED
 # ==================================================
 
+
+# Event-driven worker wake-up: no idle database polling.
+_BOT2_WAKE_CONDITION = threading.Condition()
+_BOT2_WAKE_GENERATION = 0
+_BOT2_ACTIVITY_LOCK = threading.RLock()
+_BOT2_ACTIVE_TASKS = 0
+_BOT2_LAST_ACTIVITY_MONOTONIC = time.monotonic()
+BOT2_IDLE_DRAIN_SECONDS = 15  # all workers stay awake until queue and active work are clear
+
+def clip2_wake_workers(reason="clip_message"):
+    global _BOT2_WAKE_GENERATION, _BOT2_LAST_ACTIVITY_MONOTONIC
+    with _BOT2_ACTIVITY_LOCK:
+        _BOT2_LAST_ACTIVITY_MONOTONIC = time.monotonic()
+    with _BOT2_WAKE_CONDITION:
+        _BOT2_WAKE_GENERATION += 1
+        _BOT2_WAKE_CONDITION.notify_all()
+    BOT2_LOGGER.info("BOT2 WORKERS WOKEN generation=%s reason=%s",
+                     _BOT2_WAKE_GENERATION, reason)
+
+
 def bot2_group_message_listener(message):
     try:
         if not message.chat:
@@ -402,6 +560,19 @@ def bot2_group_message_listener(message):
         # Check target GROUP ID
         if str(message.chat.id) != str(CLIP_CHANNEL_VIDEO):
             return
+
+        # Preserve the existing 25-hour API reactivation rule, but run it
+        # only when a Clip message arrives instead of polling while idle.
+        reactivate = globals().get("clip2_reactivate_expired_apis")
+        if callable(reactivate):
+            try:
+                reactivate()
+            except Exception:
+                BOT2_LOGGER.exception("API REACTIVATION CHECK ON CLIP WAKE FAILED")
+
+        clip2_wake_workers(
+            f"chat={message.chat.id} message={getattr(message, 'message_id', 'unknown')}"
+        )
 
         sender = message.from_user
         sender_name = (
@@ -977,7 +1148,12 @@ def clip2_release_database_lock():
     finally:
 
         try:
-            conn.close()
+            # This is the dedicated session-level advisory-lock connection;
+            # it must be physically closed after unlocking, not cached.
+            if hasattr(conn, "invalidate"):
+                conn.invalidate()
+            else:
+                conn.close()
         except Exception:
             pass
 
@@ -2091,7 +2267,7 @@ TABBACI: ...%
 
     admin_gem(
         "FULL MODEL PASS STARTED",
-        f"API #{api_number} | Pass {pass_number}/2 | "
+        f"API #{api_number} | Pass {pass_number}/4 | "
         f"Za a gwada duk models {len(GEMINI_MODELS)} a jere. "
         f"Candidates da aka riƙe daga baya: {len(candidates)}."
     )
@@ -2104,7 +2280,7 @@ TABBACI: ...%
         attempted_models += 1
         admin_gem(
             "MODEL ATTEMPT",
-            f"API #{api_number} | Pass {pass_number}/2 | "
+            f"API #{api_number} | Pass {pass_number}/4 | "
             f"Model {model_index}/{len(GEMINI_MODELS)}: {model_name} | "
             f"Valid candidates={len(candidates)}"
         )
@@ -2231,7 +2407,7 @@ TABBACI: ...%
     final_failures = "\n".join(failures[-14:]) or "No valid Gemini response was received."
     admin_gem(
         "ALL MODELS IN THIS PASS TESTED",
-        f"Pass {pass_number}/2 complete. Models attempted: {attempted_models}/"
+        f"Pass {pass_number}/4 complete. Models attempted: {attempted_models}/"
         f"{len(GEMINI_MODELS)}.\nCandidates retained: {len(candidates)}.\n"
         f"Errors:\n{final_failures[:1800]}"
     )
@@ -2363,7 +2539,7 @@ def clip2_start_api_reactivation_checker():
 
 
 class Bot2AllApisExhausted(RuntimeError):
-    """All currently enabled API keys completed two full model passes without a DB-ready answer."""
+    """All currently enabled API keys completed four full model passes without a DB-ready answer."""
 
 
 def clip2_gemini_identify(frame_paths, task_id, user_name, user_id, monitor_id):
@@ -2385,7 +2561,7 @@ def clip2_gemini_identify(frame_paths, task_id, user_name, user_id, monitor_id):
         clip2_touch_api(api_id)
         clip2_gemini_task_status(task_id, api_number, api_started=True)
 
-        for pass_number in (1, 2):
+        for pass_number in range(1, 5):
             try:
                 result = _clip2_gemini_identify_one_api(
                     frame_paths=frame_paths,
@@ -2408,10 +2584,10 @@ def clip2_gemini_identify(frame_paths, task_id, user_name, user_id, monitor_id):
                 last_error = error
                 raise
 
-        # API is disabled only after both complete 14-model passes have ended
+        # API is disabled only after all four complete model passes have ended
         # without an acceptable answer.
         reason = (
-            f"Two complete passes of {len(GEMINI_MODELS)} models each "
+            f"Four complete passes of {len(GEMINI_MODELS)} models each "
             f"failed to produce an acceptable movie identification. "
             f"Retained candidates={len(candidates)}."
         )
@@ -2419,7 +2595,7 @@ def clip2_gemini_identify(frame_paths, task_id, user_name, user_id, monitor_id):
         clip2_gemini_task_status(task_id, api_number, api_off=True)
 
     raise Bot2AllApisExhausted(
-        "ALL_DATABASE_APIS_EXHAUSTED_AFTER_TWO_FULL_MODEL_PASSES: "
+        "ALL_DATABASE_APIS_EXHAUSTED_AFTER_FOUR_FULL_MODEL_PASSES: "
         + str(last_error or "No acceptable movie answer")
     )
 
@@ -2685,7 +2861,7 @@ Shedar biya na kudi'''
         candidates = []
         failures = []
         api_had_valid_model_response = False
-        for pass_number in (1, 2):
+        for pass_number in range(1, 5):
             for model_index, model_name in enumerate(GEMINI_MODELS, start=1):
                 model_lock = _BOT2_MODEL_LOCKS.setdefault(model_name, threading.Lock())
                 with model_lock:
@@ -2793,7 +2969,7 @@ Shedar biya na kudi'''
                         failures.append(f"{model_name}: {error}")
                         clip2_gemini_task_status(task_id, api_number, pass_number,
                                                  model_index, model_name, "❓ Error")
-        # Image identification is best-effort: after both full passes, return
+        # Image identification is best-effort: after all four full passes, return
         # the strongest structured visual answer instead of disabling an API
         # merely because the image has limited evidence or models disagree.
         if candidates:
@@ -4239,43 +4415,133 @@ def clip2_recover_interrupted_tasks():
         conn.close()
 
 
-def bot2_clip_database_poller(worker_id):
-    _BOT2_WORKER_LOCAL.worker_id = worker_id
-    BOT2_LOGGER.info("BOT2 WORKER POLLER STARTED worker=%s", worker_id)
-    clip2_admin_send(f"🟢 BOT 2 WORKER ONLINE\\nWorker: {worker_id}")
+def clip2_has_unfinished_tasks():
+    """True while any movie-identification task is pending or in flight."""
+    conn = clip2_db()
+    try:
+        cur = conn.cursor()
+        cur.execute("""
+            SELECT EXISTS (
+                SELECT 1 FROM tasks
+                WHERE task_type = %s
+                  AND status IN (
+                      'pending', 'review_1', 'processing', 'downloading',
+                      'extracting_frames', 'identifying'
+                  )
+            )
+        """, (CLIP_TASK_TYPE,))
+        row = cur.fetchone()
+        return bool(row and row[0])
+    finally:
+        conn.close()
 
+
+def bot2_clip_database_poller(worker_id):
+    """Event-driven worker: stay awake while any task is active or arriving."""
+    global _BOT2_ACTIVE_TASKS, _BOT2_LAST_ACTIVITY_MONOTONIC
+    _BOT2_WORKER_LOCAL.worker_id = worker_id
+    BOT2_LOGGER.info("BOT2 EVENT WORKER STARTED worker=%s", worker_id)
+    clip2_admin_send(f"🟢 BOT 2 WORKER READY (SLEEPING UNTIL CLIP MESSAGE)\nWorker: {worker_id}")
+
+    seen_generation = 0
+    last_unfinished_check = 0.0
     while not _BOT2_STOP.is_set():
         try:
-            if _BOT2_TASK_LOCKS[worker_id].locked():
+            # No PostgreSQL traffic while genuinely idle.
+            with _BOT2_WAKE_CONDITION:
+                while (_BOT2_WAKE_GENERATION == seen_generation
+                       and not _BOT2_STOP.is_set()):
+                    _BOT2_WAKE_CONDITION.wait()
+                if _BOT2_STOP.is_set():
+                    break
+                seen_generation = _BOT2_WAKE_GENERATION
+
+            BOT2_LOGGER.info(
+                "BOT2 WORKER AWAKENED worker=%s generation=%s",
+                worker_id, seen_generation
+            )
+
+            # All workers remain in the active cycle while ANY worker is
+            # processing a task. The quiet timer starts over whenever a Clip
+            # message or task activity is observed. No worker may independently
+            # go to sleep while another worker still owns an in-flight task.
+            while not _BOT2_STOP.is_set():
+                if _BOT2_TASK_LOCKS[worker_id].locked():
+                    _BOT2_STOP.wait(0.25)
+                    continue
+
+                row = clip2_get_next_task()
+                if row:
+                    task_id, user_id, payload = row
+                    payload = clip2_json(payload)
+                    with _BOT2_ACTIVITY_LOCK:
+                        _BOT2_ACTIVE_TASKS += 1
+                        _BOT2_LAST_ACTIVITY_MONOTONIC = time.monotonic()
+                    try:
+                        pending_monitor_id = clip2_pending_admin_notice(
+                            task_id, user_id, payload
+                        )
+                        BOT2_LOGGER.info(
+                            "PENDING TASK FOUND worker=%s task=%s user=%s",
+                            worker_id, task_id, user_id
+                        )
+                        clip2_process_one_task(
+                            task_id, user_id, payload, pending_monitor_id,
+                            worker_id=worker_id
+                        )
+                    finally:
+                        with _BOT2_ACTIVITY_LOCK:
+                            _BOT2_ACTIVE_TASKS = max(0, _BOT2_ACTIVE_TASKS - 1)
+                            _BOT2_LAST_ACTIVITY_MONOTONIC = time.monotonic()
+                    continue
+
+                with _BOT2_ACTIVITY_LOCK:
+                    active_tasks = _BOT2_ACTIVE_TASKS
+                    quiet_for = time.monotonic() - _BOT2_LAST_ACTIVITY_MONOTONIC
+
+                # Also account for tasks waiting for a scheduled retry. Such
+                # tasks are not yet claimable by clip2_get_next_task(), but
+                # they are still unfinished and must prevent the whole bot
+                # from entering sleep. Check this only while awake.
+                unfinished = False
+                now_mono = time.monotonic()
+                if now_mono - last_unfinished_check >= 3.0:
+                    unfinished = clip2_has_unfinished_tasks()
+                    last_unfinished_check = now_mono
+                elif active_tasks == 0:
+                    unfinished = True  # defer sleep until next DB check
+
+                # Sleep only after every worker has finished, there are no
+                # pending/scheduled-retry/in-flight tasks, and the queue has
+                # remained quiet for the full drain window.
+                if (active_tasks == 0 and not unfinished
+                        and quiet_for >= BOT2_IDLE_DRAIN_SECONDS):
+                    BOT2_LOGGER.info(
+                        "BOT2 ALL WORK COMPLETE; WORKERS RETURNING TO SLEEP "
+                        "worker=%s quiet_for=%.1fs",
+                        worker_id, quiet_for
+                    )
+                    break
+
                 _BOT2_STOP.wait(0.5)
-                continue
 
-            # Do not claim or repeatedly fail pending tasks while every API is OFF.
-            if not clip2_get_enabled_apis():
-                _BOT2_STOP.wait(5)
-                continue
+            # Re-check generation before actually sleeping. If a new Clip
+            # message arrived during the drain/sleep transition, immediately
+            # start another active cycle rather than missing the wake-up.
+            with _BOT2_WAKE_CONDITION:
+                if _BOT2_WAKE_GENERATION != seen_generation:
+                    seen_generation = _BOT2_WAKE_GENERATION
+                    continue
 
-            row = clip2_get_next_task()
-            if not row:
-                _BOT2_STOP.wait(BOT2_POLL_SECONDS)
-                continue
-            task_id, user_id, payload = row
-            payload = clip2_json(payload)
-            pending_monitor_id = clip2_pending_admin_notice(task_id, user_id, payload)
-            BOT2_LOGGER.info("PENDING TASK FOUND worker=%s task=%s user=%s", worker_id, task_id, user_id)
-            clip2_process_one_task(
-                task_id, user_id, payload, pending_monitor_id,
-                worker_id=worker_id
-            )
         except Exception as error:
-            BOT2_LOGGER.exception("BOT2 DATABASE POLLER ERROR worker=%s", worker_id)
-            poller_error_text = (
-                f"🔴 BOT 2 DATABASE POLLER ERROR\\nWorker: {worker_id}\\n"
-                f"Category: {clip2_classify_error(error)}\\nError: {str(error)[:1500]}"
+            BOT2_LOGGER.exception("BOT2 EVENT WORKER ERROR worker=%s", worker_id)
+            clip2_admin_send(
+                f"🔴 BOT 2 DATABASE/WORKER ERROR\nWorker: {worker_id}\n"
+                f"Category: {clip2_classify_error(error)}\n"
+                f"Error: {str(error)[:1500]}"
             )
-            clip2_admin_send(poller_error_text)
-            clip2_gemini_admin_send(poller_error_text)
-            _BOT2_STOP.wait(3)
+            with _BOT2_WAKE_CONDITION:
+                seen_generation = _BOT2_WAKE_GENERATION
 
 
 def clip2_startup():
@@ -4435,7 +4701,7 @@ def clip2_startup():
         # 7. START DATABASE POLLER + API REACTIVATION CHECKER
         # ----------------------------------------------------
 
-        clip2_start_api_reactivation_checker()
+        # API reactivation is checked only when a Clip message wakes workers.
 
         for worker_id in BOT2_WORKER_IDS:
             threading.Thread(
@@ -4444,6 +4710,9 @@ def clip2_startup():
                 daemon=True,
                 name=f"bot2-poller-{worker_id}"
             ).start()
+
+        if recovered_tasks:
+            clip2_wake_workers("startup_recovered_tasks")
 
         # ----------------------------------------------------
         # 8. ADMIN ONLINE MESSAGE
@@ -4460,7 +4729,7 @@ def clip2_startup():
             f"Gemini models: {len(GEMINI_MODELS)}\n"
             "Task concurrency: 3\n"
             "Gemini concurrency: 1 per model\n"
-            "Gemini models per pass: all configured models; two full passes per API\n"
+            "Gemini models per pass: all configured models; four full passes per API\n"
             "Full video download: ENABLED\n"
             "Single-image direct analysis: ENABLED\n"
             "Nigerian dubbing-company logo recognition: ENABLED\n"
