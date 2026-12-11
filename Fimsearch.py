@@ -658,6 +658,55 @@ def bot2_group_message_handler(message):
 
 
 
+
+# ============================================================
+# AUTO BOOTSTRAP — GEMINI API + DEFAULT MODEL
+# Reads API key and model from Render Environment.
+# Adds missing records only. Never deletes or overwrites.
+# ============================================================
+
+BOOTSTRAP_GEMINI_API_KEY = os.getenv(
+    "GEMINI_API_KEY", ""
+).strip()
+
+BOOTSTRAP_GEMINI_MODEL = os.getenv(
+    "GEMINI_DEFAULT_MODEL", "gemini-2.5-pro"
+).strip()
+
+if not BOOTSTRAP_GEMINI_API_KEY:
+    raise RuntimeError("GEMINI_API_KEY is missing in Render Environment")
+
+if not BOOTSTRAP_GEMINI_MODEL:
+    raise RuntimeError("GEMINI_DEFAULT_MODEL is empty")
+
+try:
+    chat_cur.execute("""
+        INSERT INTO apis (api_name, api_key, status)
+        VALUES (%s, %s, 'ON')
+        ON CONFLICT (api_key) DO NOTHING
+    """, (
+        "BOT2_AUTO_GEMINI_API",
+        BOOTSTRAP_GEMINI_API_KEY
+    ))
+
+    chat_cur.execute("""
+        INSERT INTO models (model_name)
+        VALUES (%s)
+        ON CONFLICT (model_name) DO NOTHING
+    """, (BOOTSTRAP_GEMINI_MODEL,))
+
+    print("✅ GEMINI API AND MODEL BOOTSTRAP COMPLETED")
+
+except Exception:
+    chat_conn.rollback()
+    raise
+
+# ============================================================
+# END AUTO BOOTSTRAP
+# ============================================================
+
+
+
 # BOT 2 — FULL DEBUG MOVIE SCANNER
 # BOT 1 COMPATIBLE
 # ONE TASK AT A TIME
