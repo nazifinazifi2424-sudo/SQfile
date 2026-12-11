@@ -329,56 +329,6 @@ idx_box_office_movies_name_year
 ON box_office_movies (LOWER(TRIM(movie_name_year)))
 """)
 
-
-
-# ============================================================
-# AUTO BOOTSTRAP — GEMINI API + DEFAULT MODEL
-# Reads API key and model from Render Environment.
-# Adds missing records only. Never deletes or overwrites.
-# ============================================================
-
-BOOTSTRAP_GEMINI_API_KEY = os.getenv(
-    "GEMINI_API_KEY", ""
-).strip()
-
-BOOTSTRAP_GEMINI_MODEL = os.getenv(
-    "GEMINI_DEFAULT_MODEL", "gemini-2.5-pro"
-).strip()
-
-if not BOOTSTRAP_GEMINI_API_KEY:
-    raise RuntimeError("GEMINI_API_KEY is missing in Render Environment")
-
-if not BOOTSTRAP_GEMINI_MODEL:
-    raise RuntimeError("GEMINI_DEFAULT_MODEL is empty")
-
-try:
-    chat_cur.execute("""
-        INSERT INTO apis (api_name, api_key, status)
-        VALUES (%s, %s, 'ON')
-        ON CONFLICT (api_key) DO NOTHING
-    """, (
-        "BOT2_AUTO_GEMINI_API",
-        BOOTSTRAP_GEMINI_API_KEY
-    ))
-
-    chat_cur.execute("""
-        INSERT INTO models (model_name)
-        VALUES (%s)
-        ON CONFLICT (model_name) DO NOTHING
-    """, (BOOTSTRAP_GEMINI_MODEL,))
-
-    print("✅ GEMINI API AND MODEL BOOTSTRAP COMPLETED")
-
-except Exception:
-    chat_conn.rollback()
-    raise
-
-# ============================================================
-# END AUTO BOOTSTRAP
-# ============================================================
-
-
-
 # ================= SAVE ALL CHAT TABLES =================
 
 chat_conn.commit()
@@ -389,154 +339,68 @@ chat_conn.close()
 print("✅ ALL CHAT DATABASE TABLES CREATED SUCCESSFULLY")
 
 # ============================================================
-# PERSISTENT THREAD-LOCAL DATABASE CONNECTION + CONNECT RETRIES
-# Connection is opened lazily, reused by the same thread, and replaced only
-# when closed/invalid. Ten connection attempts are made per cycle, 4s apart.
+# DATABASE CONNECTION POLICY
+# Every database operation gets a fresh connection and physically closes it.
+# The only intentionally long-lived connection is the dedicated advisory-lock
+# connection, because PostgreSQL session advisory locks require that session.
 # ============================================================
-try:
-    import time as _db_retry_time
-    import threading as _db_retry_threading
-except Exception:
-    pass
 
-_DB_RETRY_LOCAL = globals().setdefault("_DB_RETRY_LOCAL", _db_retry_threading.local())
+# ============================================================
+# FRESH DATABASE CONNECTIONS + CONNECTION RETRIES
+# Every call opens a new physical PostgreSQL connection.
+# close() is never intercepted: helper finally-blocks really close the socket.
+# ============================================================
 
-
-class _PersistentDBCursor:
-    def __init__(self, raw):
-        self._raw = raw
-
-    def execute(self, *args, **kwargs):
-        try:
-            return self._raw.execute(*args, **kwargs)
-        except Exception as exc:
-            _db_retry_admin_notice(
-                f"SQL execution error: {type(exc).__name__}: {exc}"
-            )
-            raise
-
-    def executemany(self, *args, **kwargs):
-        try:
-            return self._raw.executemany(*args, **kwargs)
-        except Exception as exc:
-            _db_retry_admin_notice(
-                f"SQL batch error: {type(exc).__name__}: {exc}"
-            )
-            raise
-
-    def callproc(self, *args, **kwargs):
-        try:
-            return self._raw.callproc(*args, **kwargs)
-        except Exception as exc:
-            _db_retry_admin_notice(
-                f"SQL procedure error: {type(exc).__name__}: {exc}"
-            )
-            raise
-
-    def __getattr__(self, name):
-        return getattr(self._raw, name)
+_DB_CONNECT_MAX_ATTEMPTS = 10
+_DB_CONNECT_RETRY_SECONDS = 4
 
 
-class _PersistentDBConnection:
-    def __init__(self, raw):
-        self._raw = raw
-
-    def cursor(self, *args, **kwargs):
-        return _PersistentDBCursor(self._raw.cursor(*args, **kwargs))
-
-    def close(self):
-        # Keep the thread's connection alive for reuse.
-        return None
-
-    def invalidate(self):
-        try:
-            self._raw.close()
-        except Exception:
-            pass
-
-    def __getattr__(self, name):
-        return getattr(self._raw, name)
-
-
-_DB_RETRY_NOTICE_LOCK = threading.Lock()
-_DB_RETRY_LAST_NOTICE = 0.0
-_DB_RETRY_NOTICE_INTERVAL = 300  # one admin alert per five minutes
-
-
-def _db_retry_admin_notice(message):
-    """Log DB errors, but rate-limit Telegram alerts to avoid admin spam."""
-    global _DB_RETRY_LAST_NOTICE
-    try:
-        _db_logger = globals().get("logging")
-        if _db_logger:
-            _db_logger.error("DATABASE CONNECTION ERROR | %s", str(message)[:1200])
-        now = _db_retry_time.monotonic()
-        with _DB_RETRY_NOTICE_LOCK:
-            if now - _DB_RETRY_LAST_NOTICE < _DB_RETRY_NOTICE_INTERVAL:
-                return
-            _DB_RETRY_LAST_NOTICE = now
-        _db_bot = globals().get("bot")
-        _db_admin = globals().get("ADMIN_ID")
-        if _db_bot and _db_admin:
-            _db_bot.send_message(
-                int(_db_admin),
-                "🔴 DATABASE CONNECTION ERROR\\n"
-                "━━━━━━━━━━━━━━━━━━━━\\n"
-                f"{str(message)[:2500]}\\n"
-                "An yi ƙoƙarin haɗuwa sau 3; an dakatar da wannan zagayen."
-            )
-    except Exception:
-        pass
-
-
-def _db_get_persistent_connection(_original_connect):
-    cached = getattr(_DB_RETRY_LOCAL, "connection", None)
-    if cached is not None:
-        try:
-            if not getattr(cached._raw, "closed", 0):
-                return cached
-        except Exception:
-            pass
-        try:
-            cached.invalidate()
-        except Exception:
-            pass
-        _DB_RETRY_LOCAL.connection = None
-
-    last_error = None
-    for attempt in range(1, 4):
-        try:
-            raw = _original_connect()
-            wrapped = _PersistentDBConnection(raw)
-            _DB_RETRY_LOCAL.connection = wrapped
-            return wrapped
-        except Exception as exc:
-            last_error = exc
-            _db_retry_admin_notice(
-                f"Connection attempt {attempt}/3: {type(exc).__name__}: {exc}"
-            )
-            if attempt < 3:
-                _db_retry_time.sleep(4)
-
-    raise RuntimeError(
-        f"DATABASE_CONNECTION_FAILED_AFTER_3_ATTEMPTS: {last_error}"
-    ) from last_error
-
-
-def _install_persistent_db_wrapper(function_name):
-    current = globals().get(function_name)
-    if not callable(current) or getattr(current, "_persistent_retry_wrapper", False):
+def _install_fresh_db_retry(function_name):
+    original_connect = globals().get(function_name)
+    if not callable(original_connect) or getattr(original_connect, "_fresh_retry_wrapper", False):
         return
-    def _wrapped_connection():
-        return _db_get_persistent_connection(current)
-    _wrapped_connection._persistent_retry_wrapper = True
-    _wrapped_connection._original_connection_function = current
-    globals()[function_name] = _wrapped_connection
 
-_install_persistent_db_wrapper("get_all_chat_db_conn")
-_install_persistent_db_wrapper("get_conn")
+    def _fresh_connection():
+        last_error = None
+        for attempt in range(1, _DB_CONNECT_MAX_ATTEMPTS + 1):
+            try:
+                # Always create a new psycopg2 connection; never reuse a
+                # thread-local or process-wide cached connection.
+                return original_connect()
+            except Exception as exc:
+                last_error = exc
+                try:
+                    logger = globals().get("logging")
+                    if logger:
+                        logger.error(
+                            "%s CONNECTION ATTEMPT %s/%s FAILED: %s",
+                            function_name, attempt, _DB_CONNECT_MAX_ATTEMPTS,
+                            repr(exc)[:1200]
+                        )
+                    admin_bot = globals().get("bot")
+                    admin_id = globals().get("ADMIN_ID")
+                    if admin_bot and admin_id:
+                        admin_bot.send_message(
+                            int(admin_id),
+                            "🔴 DATABASE CONNECTION ERROR\\n"
+                            f"Database function: {function_name}\\n"
+                            f"Connection attempt {attempt}/{_DB_CONNECT_MAX_ATTEMPTS}:\\n"
+                            f"{type(exc).__name__}: {str(exc)[:1800]}\\n"
+                            "Za a sake gwadawa bayan seconds 4."
+                        )
+                except Exception:
+                    pass
+                if attempt < _DB_CONNECT_MAX_ATTEMPTS:
+                    time.sleep(_DB_CONNECT_RETRY_SECONDS)
+        raise last_error
+
+    _fresh_connection._fresh_retry_wrapper = True
+    _fresh_connection._original_connection_function = original_connect
+    globals()[function_name] = _fresh_connection
 
 
+_install_fresh_db_retry("get_all_chat_db_conn")
+_install_fresh_db_retry("get_conn")
 
 
 # ============================================================
@@ -705,9 +569,6 @@ def bot2_group_message_listener(message):
 )
 def bot2_group_message_handler(message):
     bot2_group_message_listener(message)
-
-
-
 
 
 
@@ -1388,7 +1249,6 @@ def clip2_get_next_task():
             SELECT task_id, user_id, payload
             FROM tasks
             WHERE task_type = %s
-              AND COALESCE(payload->>'bot2_abandoned_after_retries', 'false') <> 'true'
               AND (
                     (
                         status IN ('pending', 'review_1')
@@ -1751,11 +1611,7 @@ def clip2_retry_delay_from_error(error, default_seconds=10):
 # ============================================================
 
 def clip2_requeue_technical_failure(task_id, user_id, error, delay_seconds=10):
-    """
-    Retry a technical failure at most three times. After the third failure,
-    preserve the DB task as PENDING but park it so workers do not loop forever.
-    No task row is deleted and no unrelated DB data is changed.
-    """
+    """Requeue infrastructure/API failures without letting them decide Gemini review status."""
     delay_seconds = max(10, int(delay_seconds or 10))
     conn = clip2_db()
     try:
@@ -1768,28 +1624,13 @@ def clip2_requeue_technical_failure(task_id, user_id, error, delay_seconds=10):
                 payload = COALESCE(payload, '{}'::jsonb)
                           || jsonb_build_object(
                               'bot2_next_retry_at',
-                              CASE
-                                  WHEN COALESCE(
-                                      NULLIF(payload->>'bot2_technical_retry_count', '')::integer,
-                                      0
-                                  ) + 1 >= 3
-                                  THEN '9999-12-31T23:59:59+00:00'
-                                  ELSE (NOW() + (%s * INTERVAL '1 second'))::text
-                              END,
+                              (NOW() + (%s * INTERVAL '1 second'))::text,
                               'bot2_last_technical_error', %s,
                               'bot2_technical_retry_count',
                               COALESCE(
                                   NULLIF(payload->>'bot2_technical_retry_count', '')::integer,
                                   0
-                              ) + 1,
-                              'bot2_abandoned_after_retries',
-                              CASE
-                                  WHEN COALESCE(
-                                      NULLIF(payload->>'bot2_technical_retry_count', '')::integer,
-                                      0
-                                  ) + 1 >= 3 THEN true
-                                  ELSE false
-                              END
+                              ) + 1
                           ),
                 lease_until = NULL,
                 heartbeat_at = NULL,
@@ -1800,8 +1641,7 @@ def clip2_requeue_technical_failure(task_id, user_id, error, delay_seconds=10):
               AND status NOT IN ('completed', 'delivered', 'failed', 'timed_out',
                                  'review_1', 'review_2')
             RETURNING payload->>'bot2_next_retry_at',
-                      payload->>'bot2_technical_retry_count',
-                      payload->>'bot2_abandoned_after_retries'
+                      payload->>'bot2_technical_retry_count'
         """, (
             str(error)[:2000],
             delay_seconds,
@@ -1827,6 +1667,12 @@ def clip2_requeue_technical_failure(task_id, user_id, error, delay_seconds=10):
     finally:
         conn.close()
 
+
+# ============================================================
+# MOVE TASK TO REVIEW 1 / REVIEW 2
+# FIRST FAILURE -> REVIEW 1 (RETRY)
+# SECOND FAILURE -> REVIEW 2 (PARK FOR FUTURE REVIEW SYSTEM)
+# ============================================================
 
 def clip2_mark_for_review(task_id, user_id, error):
 
@@ -4401,13 +4247,9 @@ def clip2_process_one_task(
 
         retry_at = retry_result[0] if retry_result else "not requeued (task state changed)"
         technical_retry_count = retry_result[1] if retry_result else "unknown"
-        task_parked = bool(retry_result and len(retry_result) > 2
-                           and str(retry_result[2]).lower() == "true")
         clip2_admin_report = (
-            ("⛔ BOT 2 — TASK YA TSAYA BAYAN KUSKURE SAU 3; AN BAR SHI PENDING\\n"
-             if task_parked else
-             "🟡 BOT 2 — TECHNICAL FAILURE; RETRY SCHEDULED\\n")
-            + "━━━━━━━━━━━━━━━━━━━━\\n"
+            "🟡 BOT 2 — TECHNICAL FAILURE; RETRY SCHEDULED\\n"
+            "━━━━━━━━━━━━━━━━━━━━\\n"
             f"👤 User: {user_name}\\n"
             f"🏷 Username: {user_tag}\\n"
             f"🆔 User ID: <code>{user_id}</code>\\n"
@@ -4415,16 +4257,20 @@ def clip2_process_one_task(
             f"📍 Last stage: {stage}\\n"
             f"🔍 Error category: {clip2_classify_error(error)}\\n"
             f"⏳ Retry at: {retry_at}\\n"
-            f"🔁 Technical retries: {technical_retry_count}/3\\n"
-            + ("📌 Task ya kasance PENDING amma an ajiye shi a gefe; ba zai sake maimaita kansa ba.\\n"
-               if task_parked else "")
-            + f"\\n❌ Error: {str(error)[:1500]}\\n"
-            + "━━━━━━━━━━━━━━━━━━━━"
+            f"🔁 Technical retries: {technical_retry_count}\\n\\n"
+            f"❌ Error: {str(error)[:1500]}\\n"
+            "━━━━━━━━━━━━━━━━━━━━"
         )
         if monitor_id:
             clip2_admin_edit(monitor_id, clip2_admin_report)
         else:
             clip2_admin_send(clip2_admin_report)
+        clip2_gemini_admin_send(
+            "BOT 2 TECHNICAL FAILURE — TASK REQUEUED\\n"
+            f"Task: {task_id}\\nUser: {user_id}\\nStage: {stage}\\n"
+            f"Category: {clip2_classify_error(error)}\\n"
+            f"Retry at: {retry_at}\\nError: {str(error)[:1500]}"
+        )
 
     finally:
 
@@ -4503,7 +4349,6 @@ def clip2_has_unfinished_tasks():
             SELECT EXISTS (
                 SELECT 1 FROM tasks
                 WHERE task_type = %s
-                  AND COALESCE(payload->>'bot2_abandoned_after_retries', 'false') <> 'true'
                   AND status IN (
                       'pending', 'review_1', 'processing', 'downloading',
                       'extracting_frames', 'identifying'
@@ -4517,17 +4362,26 @@ def clip2_has_unfinished_tasks():
 
 
 def bot2_clip_database_poller(worker_id):
-    """Event-driven worker: stay awake while any task is active or arriving."""
+    """
+    Event-driven worker:
+    - Sleeps without opening PostgreSQL connections.
+    - A new Clip group message wakes all three workers.
+    - While awake, workers fetch and process available tasks.
+    - When no claimable task remains and all workers are idle, they sleep again.
+    - No periodic database polling is performed while idle.
+    """
     global _BOT2_ACTIVE_TASKS, _BOT2_LAST_ACTIVITY_MONOTONIC
     _BOT2_WORKER_LOCAL.worker_id = worker_id
     BOT2_LOGGER.info("BOT2 EVENT WORKER STARTED worker=%s", worker_id)
-    clip2_admin_send(f"🟢 BOT 2 WORKER READY (SLEEPING UNTIL CLIP MESSAGE)\nWorker: {worker_id}")
+    clip2_admin_send(
+        f"🟢 BOT 2 WORKER READY (SLEEPING UNTIL CLIP MESSAGE)\\nWorker: {worker_id}"
+    )
 
     seen_generation = 0
-    last_unfinished_check = 0.0
+
     while not _BOT2_STOP.is_set():
         try:
-            # No PostgreSQL traffic while genuinely idle.
+            # True idle: wait for a Telegram event; no DB connection is opened.
             with _BOT2_WAKE_CONDITION:
                 while (_BOT2_WAKE_GENERATION == seen_generation
                        and not _BOT2_STOP.is_set()):
@@ -4541,16 +4395,15 @@ def bot2_clip_database_poller(worker_id):
                 worker_id, seen_generation
             )
 
-            # All workers remain in the active cycle while ANY worker is
-            # processing a task. The quiet timer starts over whenever a Clip
-            # message or task activity is observed. No worker may independently
-            # go to sleep while another worker still owns an in-flight task.
             while not _BOT2_STOP.is_set():
                 if _BOT2_TASK_LOCKS[worker_id].locked():
                     _BOT2_STOP.wait(0.25)
                     continue
 
+                # A fresh DB connection is opened inside this helper and physically
+                # closed in its finally block after this one queue lookup.
                 row = clip2_get_next_task()
+
                 if row:
                     task_id, user_id, payload = row
                     payload = clip2_json(payload)
@@ -4575,39 +4428,34 @@ def bot2_clip_database_poller(worker_id):
                             _BOT2_LAST_ACTIVITY_MONOTONIC = time.monotonic()
                     continue
 
+                # No claimable task was found. Do not keep querying PostgreSQL
+                # while another worker is still processing its claimed task.
                 with _BOT2_ACTIVITY_LOCK:
                     active_tasks = _BOT2_ACTIVE_TASKS
-                    quiet_for = time.monotonic() - _BOT2_LAST_ACTIVITY_MONOTONIC
 
-                # Also account for tasks waiting for a scheduled retry. Such
-                # tasks are not yet claimable by clip2_get_next_task(), but
-                # they are still unfinished and must prevent the whole bot
-                # from entering sleep. Check this only while awake.
-                unfinished = False
-                now_mono = time.monotonic()
-                if now_mono - last_unfinished_check >= 3.0:
-                    unfinished = clip2_has_unfinished_tasks()
-                    last_unfinished_check = now_mono
-                elif active_tasks == 0:
-                    unfinished = True  # defer sleep until next DB check
+                if active_tasks > 0:
+                    _BOT2_STOP.wait(0.5)
+                    continue
 
-                # Sleep only after every worker has finished, there are no
-                # pending/scheduled-retry/in-flight tasks, and the queue has
-                # remained quiet for the full drain window.
-                if (active_tasks == 0 and not unfinished
-                        and quiet_for >= BOT2_IDLE_DRAIN_SECONDS):
+                # One final fresh-connection check catches a task that arrived
+                # during the transition. This is not a polling loop.
+                if clip2_has_unfinished_tasks():
+                    # A scheduled retry or an in-flight task may remain. Park
+                    # until a new Clip message wakes workers; do not poll DB.
                     BOT2_LOGGER.info(
-                        "BOT2 ALL WORK COMPLETE; WORKERS RETURNING TO SLEEP "
-                        "worker=%s quiet_for=%.1fs",
-                        worker_id, quiet_for
+                        "BOT2 NO CLAIMABLE TASK; UNFINISHED TASK EXISTS; "
+                        "WORKER PARKING worker=%s",
+                        worker_id
                     )
-                    break
+                else:
+                    BOT2_LOGGER.info(
+                        "BOT2 QUEUE EMPTY; WORKER RETURNING TO SLEEP worker=%s",
+                        worker_id
+                    )
+                break
 
-                _BOT2_STOP.wait(0.5)
-
-            # Re-check generation before actually sleeping. If a new Clip
-            # message arrived during the drain/sleep transition, immediately
-            # start another active cycle rather than missing the wake-up.
+            # Close the wake/sleep race: if a message arrived during the last
+            # database check, consume the new generation and immediately resume.
             with _BOT2_WAKE_CONDITION:
                 if _BOT2_WAKE_GENERATION != seen_generation:
                     seen_generation = _BOT2_WAKE_GENERATION
@@ -4616,8 +4464,8 @@ def bot2_clip_database_poller(worker_id):
         except Exception as error:
             BOT2_LOGGER.exception("BOT2 EVENT WORKER ERROR worker=%s", worker_id)
             clip2_admin_send(
-                f"🔴 BOT 2 DATABASE/WORKER ERROR\nWorker: {worker_id}\n"
-                f"Category: {clip2_classify_error(error)}\n"
+                f"🔴 BOT 2 DATABASE/WORKER ERROR\\nWorker: {worker_id}\\n"
+                f"Category: {clip2_classify_error(error)}\\n"
                 f"Error: {str(error)[:1500]}"
             )
             with _BOT2_WAKE_CONDITION:
