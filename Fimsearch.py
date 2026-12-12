@@ -1,4 +1,5 @@
 
+
 import os
 import time
 import shutil
@@ -474,6 +475,9 @@ def bot2_group_message_listener(message):
             or "[Babu rubutu]"
         )
 
+        _BOT2_TASK_WAKE.set()
+        _BOT2_API_WAKE.set()
+
         # DEBUG LOG
         BOT2_LOGGER.info(
             "GROUP MESSAGE RECEIVED | "
@@ -524,6 +528,14 @@ def bot2_group_message_listener(message):
     ]
 )
 def bot2_group_message_handler(message):
+    # A new message in the configured Clip channel is the wake signal.
+    # Workers then query PostgreSQL for pending/review_1 work.
+    try:
+        if message.chat and str(message.chat.id) == str(CLIP_CHANNEL_VIDEO):
+            _BOT2_TASK_WAKE.set()
+            _BOT2_API_WAKE.set()
+    except Exception:
+        BOT2_LOGGER.exception("BOT2 TASK WAKE SIGNAL FAILED")
     bot2_group_message_listener(message)
 
 
@@ -602,6 +614,8 @@ BOT2_EDIT_MONITOR = True
 BOT2_LOGGER = logging.getLogger("CLIP_BOT_2")
 
 _BOT2_STOP = threading.Event()
+_BOT2_TASK_WAKE = threading.Event()
+_BOT2_API_WAKE = threading.Event()
 _BOT2_STARTED = False
 _BOT2_START_LOCK = threading.Lock()
 
@@ -763,13 +777,13 @@ def clip2_gemini_task_status(task_id, api_number, pass_number=None,
             state = {"message_id": None, "apis": {}, "text": ""}
             _BOT2_GEMINI_DEBUG_MESSAGES[task_key] = state
         item = state["apis"].setdefault(
-            int(api_number), {"rounds": {1: {}, 2: {}}, "complete": False, "off": False}
+            int(api_number), {"rounds": {1: {}, 2: {}, 3: {}}, "complete": False, "off": False}
         )
         if api_started:
-            item["rounds"] = {1: {}, 2: {}}
+            item["rounds"] = {1: {}, 2: {}, 3: {}}
             item["complete"] = False
             item["off"] = False
-        if model_index is not None and pass_number in (1, 2):
+        if model_index is not None and pass_number in (1, 2, 3):
             item["rounds"][int(pass_number)][int(model_index)] = (
                 f"{model_name} {status or '❓'}"
             )
@@ -782,21 +796,12 @@ def clip2_gemini_task_status(task_id, api_number, pass_number=None,
         for number in sorted(state["apis"]):
             api = state["apis"][number]
             rows.append(f"API {number}" + (" ❌" if api["off"] else " ✅"))
-            round1 = api["rounds"][1]
-            round2 = api["rounds"][2]
-            for idx in sorted(round1):
-                rows.append(f"{idx}: {round1[idx]}")
-            if round2:
-                rows.append("Round 2")
-                for idx in sorted(round2):
-                    previous = round1.get(idx)
-                    second = round2[idx]
-                    if previous:
-                        previous_status = previous.split(" ", 1)[1] if " " in previous else previous
-                        second_status = second.split(" ", 1)[1] if " " in second else second
-                        rows.append(f"{idx}: {previous_status} + {second_status}")
-                    else:
-                        rows.append(f"{idx}: {second}")
+            for round_no in (1, 2, 3):
+                round_items = api["rounds"][round_no]
+                if round_no > 1 and round_items:
+                    rows.append(f"Round {round_no}")
+                for idx in sorted(round_items):
+                    rows.append(f"{idx}: {round_items[idx]}")
             if api["complete"]:
                 rows.append(f"API {number} Task Complete ✅🎊")
             elif api["off"]:
@@ -2106,6 +2111,15 @@ TABBACI: ...%
     }
     failures = []
     attempted_models = 0
+    # Only complete, structured movie answers count toward the 1/2/3 decision.
+    # HTTP errors, quota limits, congestion, empty or malformed answers do not count.
+    # Carry complete answers from a failed earlier API into the next API.
+    # Do not count quota/network/model errors as candidates.
+    valid_answers = [
+        item for item in candidates
+        if item.get("api_number") != api_number
+        and (clip2_gemini_candidate_verified(item) or item.get("_uncertain"))
+    ][-2:]
     model_locks = _BOT2_MODEL_LOCKS
     if not model_locks:
         model_locks.update({name: threading.Lock() for name in GEMINI_MODELS})
@@ -2143,25 +2157,44 @@ TABBACI: ...%
 
     admin_gem(
         "FULL MODEL PASS STARTED",
-        f"API #{api_number} | Pass {pass_number}/2 | "
+        f"API #{api_number} | Round {pass_number}/3 | "
         f"Za a gwada duk models {len(GEMINI_MODELS)} a jere. "
         f"Candidates da aka riƙe daga baya: {len(candidates)}."
     )
 
-    # Do not stop merely because three answers have been received. A result is
-    # accepted only by the existing strong single-answer rule or title agreement.
+    # Keep trying configured models until three COMPLETE answers arrive.
+    # Errors and weak/incomplete answers are not counted.
     for model_index, model_name in enumerate(GEMINI_MODELS, start=1):
+        if len(valid_answers) >= 3:
+            break
         model_lock = model_locks.setdefault(model_name, threading.Lock())
         model_lock.acquire()
         attempted_models += 1
         admin_gem(
             "MODEL ATTEMPT",
-            f"API #{api_number} | Pass {pass_number}/2 | "
+            f"API #{api_number} | Round {pass_number}/3 | "
             f"Model {model_index}/{len(GEMINI_MODELS)}: {model_name} | "
             f"Valid candidates={len(candidates)}"
         )
         try:
             request_body = json.loads(json.dumps(body))
+            if len(valid_answers) >= 2:
+                # Model 3 (the third successful complete answer, not the third
+                # attempted model) receives the first two answers as a comparison
+                # task while retaining the original visual-identification prompt.
+                comparison = (
+                    "\\n\\nAIKI NA ƘARSHE — KA KWATANTA AMSOSHIN MODELS BIYU NA BAYA:"
+                    "\\nModel na farko: " + str(valid_answers[0].get("title")) +
+                    " | Shekara: " + str(valid_answers[0].get("year")) +
+                    " | Jarumi: " + str(valid_answers[0].get("actor")) +
+                    "\\nModel na biyu: " + str(valid_answers[1].get("title")) +
+                    " | Shekara: " + str(valid_answers[1].get("year")) +
+                    " | Jarumi: " + str(valid_answers[1].get("actor")) +
+                    "\\nKa sake duba hotuna 10, ka tantance wanne amsa ce ta dace da hujjojin hotunan. "
+                    "Kada ka bi amsar wani model kawai. Idan babu wadda za ka tabbatar, "
+                    "rubuta BA A TABBATAR BA. Ka dawo da format ɗin amsar da aka nema a sama."
+                )
+                request_body["contents"][0]["parts"][0]["text"] += comparison
             url = (
                 "https://generativelanguage.googleapis.com/v1beta/models/"
                 + model_name + ":generateContent"
@@ -2225,44 +2258,82 @@ TABBACI: ...%
                 continue
 
             parsed = clip2_gemini_parse_candidate(answer)
-            if not parsed.get("title"):
-                failures.append(f"{model_name}: INVALID_OR_MISSING_MOVIE_TITLE")
-                admin_model_result(model_index, model_name, pass_number, "📝❌ Amsa mara inganci")
+            raw_lower = answer.lower()
+            explicit_uncertainty = (
+                any(marker in raw_lower for marker in (
+                    "ba a tabbatar ba", "ba a gane ba", "uncertain", "not sure"
+                ))
+                and all(label in raw_lower for label in ("sunan fim", "shekara", "jarumi"))
+            )
+            if not clip2_gemini_candidate_verified(parsed) and not explicit_uncertainty:
+                failures.append(f"{model_name}: INCOMPLETE_OR_INVALID_ANSWER")
+                admin_model_result(model_index, model_name, pass_number, "📝❌ Amsa ba cikakkiya ba")
                 continue
+            if explicit_uncertainty and not clip2_gemini_candidate_verified(parsed):
+                parsed["_uncertain"] = True
 
             parsed["model"] = model_name
             parsed["elapsed"] = elapsed
             parsed["api_number"] = api_number
             parsed["pass_number"] = pass_number
+            valid_answers.append(parsed)
             candidates.append(parsed)
 
             admin_model_result(model_index, model_name, pass_number, "🟡 Amsa ta zo")
 
-            # Preserve the existing Model-1 strong-answer acceptance rule.
-            if (
-                model_index == 1
-                and not candidates[:-1]
-                and parsed.get("year")
-                and parsed.get("actor")
-                and parsed.get("confidence", 0) >= 85
-            ):
-                admin_model_result(model_index, model_name, pass_number, "✅ Yayi aiki 🎊")
+            # Model 1 may stand alone only with a complete answer and >=85% confidence.
+            if len(valid_answers) == 1 and parsed.get("confidence", 0) >= 85:
+                admin_model_result(model_index, model_name, pass_number, "✅ Model 1 ya isa 🎊")
                 clip2_gemini_task_status(task_id, api_number, task_complete=True)
-                return (
-                    parsed["title"], parsed["year"], parsed["actor"],
-                    parsed["model"]
-                )
+                return (parsed["title"], parsed["year"], parsed["actor"], parsed["model"])
 
-            # Any two independent valid answers agreeing on the title are enough.
-            for previous in candidates[:-1]:
-                if titles_match(previous["title"], parsed["title"]):
-                    winner = merge_matching_answers([previous, parsed])
-                    admin_model_result(model_index, model_name, pass_number, "✅ Yayi aiki 🎊")
+            # Model 2: accept only when the two complete answers agree on title,
+            # release year and (when both supplied) lead actor.
+            if len(valid_answers) == 2:
+                first = valid_answers[0]
+                same_title = titles_match(first["title"], parsed["title"])
+                same_year = str(first["year"]) == str(parsed["year"])
+                same_actor = (
+                    clip2_gemini_title_key(first["actor"]) ==
+                    clip2_gemini_title_key(parsed["actor"])
+                )
+                if same_title and same_year and same_actor:
+                    winner = merge_matching_answers([first, parsed])
+                    admin_model_result(model_index, model_name, pass_number, "✅ Model 1+2 sun yi daidai")
                     clip2_gemini_task_status(task_id, api_number, task_complete=True)
-                    return (
-                        winner["title"], winner.get("year", ""),
-                        winner.get("actor", ""), winner["model"]
+                    return (winner["title"], winner["year"], winner["actor"], winner["model"])
+
+            # Model 3 is the final adjudicator. If it supports either of the
+            # first two complete candidates, use the agreeing candidate(s).
+            # If it independently gives a strong complete answer, it decides.
+            if len(valid_answers) == 3:
+                first, second, third = valid_answers
+                agreeing = []
+                for prior in (first, second):
+                    if (titles_match(prior["title"], third["title"])
+                            and str(prior["year"]) == str(third["year"])):
+                        agreeing.append(prior)
+                if agreeing:
+                    winner = merge_matching_answers(agreeing + [third])
+                    admin_model_result(model_index, model_name, pass_number, "✅ Model 3 ya tabbatar")
+                    clip2_gemini_task_status(task_id, api_number, task_complete=True)
+                    return (winner["title"], winner["year"], winner["actor"], winner["model"])
+                if third.get("confidence", 0) >= 85:
+                    admin_model_result(model_index, model_name, pass_number, "✅ Model 3 ya yanke hukunci")
+                    clip2_gemini_task_status(task_id, api_number, task_complete=True)
+                    return (third["title"], third["year"], third["actor"], third["model"])
+                admin_model_result(model_index, model_name, pass_number, "⚠️ Models 1, 2, 3 ba su tabbatar ba")
+                if pass_number >= 3:
+                    raise Bot2NeedsReview(
+                        "THREE_COMPLETE_MODEL_ANSWERS_UNCERTAIN_OR_DISAGREE_AFTER_THREE_ROUNDS: "
+                        + " | ".join(
+                            f"{item.get('model')}={item.get('title')}/{item.get('year')}"
+                            for item in valid_answers
+                        )
                     )
+                # Round 1/2 was inconclusive: continue to the next full round
+                # before sending the task to REVIEW_1.
+                break
 
         except requests.exceptions.RequestException as error:
             category = clip2_gemini_error_category(error=error)
@@ -2283,7 +2354,7 @@ TABBACI: ...%
     final_failures = "\n".join(failures[-14:]) or "No valid Gemini response was received."
     admin_gem(
         "ALL MODELS IN THIS PASS TESTED",
-        f"Pass {pass_number}/2 complete. Models attempted: {attempted_models}/"
+        f"Round {pass_number}/3 complete. Models attempted: {attempted_models}/"
         f"{len(GEMINI_MODELS)}.\nCandidates retained: {len(candidates)}.\n"
         f"Errors:\n{final_failures[:1800]}"
     )
@@ -2386,6 +2457,7 @@ def clip2_reactivate_expired_apis():
             clip2_gemini_admin_send(
                 f"API CHECKER: An mayar da API {count} zuwa ON bayan awanni 25."
             )
+            _BOT2_TASK_WAKE.set()
         return count
     except Exception:
         conn.rollback()
@@ -2396,7 +2468,13 @@ def clip2_reactivate_expired_apis():
 
 
 def clip2_api_reactivation_loop():
-    while not _BOT2_STOP.wait(3600):
+    # No hourly idle DB polling. Recheck expired OFF APIs only when a new
+    # Clip-channel message arrives; successful reactivation wakes task workers.
+    while not _BOT2_STOP.is_set():
+        _BOT2_API_WAKE.wait()
+        if _BOT2_STOP.is_set():
+            break
+        _BOT2_API_WAKE.clear()
         clip2_reactivate_expired_apis()
 
 
@@ -2415,7 +2493,42 @@ def clip2_start_api_reactivation_checker():
 
 
 class Bot2AllApisExhausted(RuntimeError):
-    """All currently enabled API keys completed two full model passes without a DB-ready answer."""
+    """All currently enabled API keys completed three full model rounds without a DB-ready answer."""
+
+
+class Bot2NeedsReview(RuntimeError):
+    """Three complete model answers were received but none could verify the movie."""
+
+
+def clip2_force_review1(task_id, user_id, reason):
+    conn = clip2_db()
+    try:
+        cur = conn.cursor()
+        cur.execute("""
+            UPDATE tasks
+            SET status = 'review_1',
+                assigned_worker = NULL,
+                error_message = %s,
+                lease_until = NULL,
+                heartbeat_at = NOW(),
+                updated_at = NOW()
+            WHERE task_id = %s AND user_id = %s
+              AND status NOT IN ('completed','delivered','failed','timed_out','review_2')
+            RETURNING task_id
+        """, (str(reason)[:2000], task_id, user_id))
+        updated = cur.fetchone()
+        cur.execute("""
+            UPDATE workers SET current_task_id = NULL,
+                last_heartbeat = NOW(), updated_at = NOW()
+            WHERE worker_id = %s
+        """, (clip2_current_worker_id(),))
+        conn.commit()
+        return bool(updated)
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 
 def clip2_gemini_identify(frame_paths, task_id, user_name, user_id, monitor_id):
@@ -2437,7 +2550,7 @@ def clip2_gemini_identify(frame_paths, task_id, user_name, user_id, monitor_id):
         clip2_touch_api(api_id)
         clip2_gemini_task_status(task_id, api_number, api_started=True)
 
-        for pass_number in (1, 2):
+        for pass_number in (1, 2, 3):
             try:
                 result = _clip2_gemini_identify_one_api(
                     frame_paths=frame_paths,
@@ -2460,10 +2573,9 @@ def clip2_gemini_identify(frame_paths, task_id, user_name, user_id, monitor_id):
                 last_error = error
                 raise
 
-        # API is disabled only after both complete 14-model passes have ended
-        # without an acceptable answer.
+        # Disable an API only after three complete rounds without a DB-ready answer.
         reason = (
-            f"Two complete passes of {len(GEMINI_MODELS)} models each "
+            f"Three complete rounds of {len(GEMINI_MODELS)} models each "
             f"failed to produce an acceptable movie identification. "
             f"Retained candidates={len(candidates)}."
         )
@@ -2471,7 +2583,7 @@ def clip2_gemini_identify(frame_paths, task_id, user_name, user_id, monitor_id):
         clip2_gemini_task_status(task_id, api_number, api_off=True)
 
     raise Bot2AllApisExhausted(
-        "ALL_DATABASE_APIS_EXHAUSTED_AFTER_TWO_FULL_MODEL_PASSES: "
+        "ALL_DATABASE_APIS_EXHAUSTED_AFTER_THREE_FULL_MODEL_ROUNDS: "
         + str(last_error or "No acceptable movie answer")
     )
 
@@ -2737,7 +2849,7 @@ Shedar biya na kudi'''
         candidates = []
         failures = []
         api_had_valid_model_response = False
-        for pass_number in (1, 2):
+        for pass_number in (1, 2, 3):
             for model_index, model_name in enumerate(GEMINI_MODELS, start=1):
                 model_lock = _BOT2_MODEL_LOCKS.setdefault(model_name, threading.Lock())
                 with model_lock:
@@ -2845,7 +2957,7 @@ Shedar biya na kudi'''
                         failures.append(f"{model_name}: {error}")
                         clip2_gemini_task_status(task_id, api_number, pass_number,
                                                  model_index, model_name, "❓ Error")
-        # Image identification is best-effort: after both full passes, return
+        # Image identification is best-effort: after all three rounds, return
         # the strongest structured visual answer instead of disabling an API
         # merely because the image has limited evidence or models disagree.
         if candidates:
@@ -2977,29 +3089,10 @@ def clip2_requeue_after_all_apis_exhausted(task_id, user_id, reason):
     No new database columns are used; only existing payload keys are removed.
     """
     bot2_payload_keys = [
-        "bot2_file_id",
-        "bot2_file_unique_id",
-        "bot2_file_size",
-        "bot2_source_verified",
-        "bot2_verified_user_id",
-        "bot2_verified_chat_id",
-        "bot2_verified_message_id",
-        "download_completed",
-        "downloaded_bytes",
-        "downloaded_at",
-        "downloaded_video_path",
-        "frames_extracted",
-        "frames_extraction_completed",
-        "review_frames_cached",
-        "review_frames_dir",
-        "bot2_artifacts_task_id",
-        "bot2_artifacts_user_id",
         "bot2_next_retry_at",
         "bot2_last_technical_error",
         "bot2_technical_retry_count",
-        "bot2_claim_origin",
-        "bot2_gemini_candidates",
-        "bot2_gemini_partial_answer"
+        "bot2_claim_origin"
     ]
 
     conn = clip2_db()
@@ -4133,6 +4226,19 @@ def clip2_process_one_task(
         # Completed task: immediately free the cached JPEG frames from Render.
         clip2_delete_review_frames(task_id)
 
+    except Bot2NeedsReview as error:
+        BOT2_LOGGER.warning("BOT2 AI DECISION MOVED TO REVIEW_1 task=%s", task_id)
+        try:
+            moved = clip2_force_review1(task_id, user_id, str(error))
+        except Exception:
+            moved = False
+            BOT2_LOGGER.exception("FAILED TO MOVE UNCERTAIN AI RESULT TO REVIEW_1")
+        clip2_admin_send(
+            "🟠 BOT 2 — AI TA KASA TABBATARWA; AN MAYAR DA TASK REVIEW_1\\n"
+            f"Task: {task_id}\\nUser: {user_id}\\n"
+            f"DB status updated: {moved}\\nDalili: {str(error)[:1600]}"
+        )
+
     except Bot2AllApisExhausted as error:
 
         BOT2_LOGGER.warning(
@@ -4141,11 +4247,8 @@ def clip2_process_one_task(
             user_id
         )
 
-        # Delete every local artifact before making the task claimable again.
-        # This prevents another worker from seeing PENDING while stale frames/video
-        # are still present and mistakenly resuming the previous attempt.
-        clip2_delete_review_frames(task_id)
-
+        # Keep downloaded video, extracted frames, or the single downloaded image.
+        # A later retry/API rotation must reuse these artifacts instead of downloading again.
         try:
             requeued = clip2_requeue_after_all_apis_exhausted(
                 task_id,
@@ -4164,7 +4267,7 @@ def clip2_process_one_task(
                 "An mayar da task zuwa PENDING.\n"
                 "An share video cache, frames da sauran temporary files.\n"
                 "Bot zai jira API; idan an ƙara API ko an dawo da OFF zuwa ON, "
-                "za a sake fara task daga farko."
+                "za a ci gaba da cache idan yana nan."
             )
         else:
             clip2_admin_send(
@@ -4296,20 +4399,32 @@ def bot2_clip_database_poller(worker_id):
     BOT2_LOGGER.info("BOT2 WORKER POLLER STARTED worker=%s", worker_id)
     clip2_admin_send(f"🟢 BOT 2 WORKER ONLINE\\nWorker: {worker_id}")
 
+    # One startup recovery scan; after an empty result the worker sleeps on an
+    # in-memory event and makes no idle PostgreSQL polling queries.
+    startup_scan = True
     while not _BOT2_STOP.is_set():
         try:
             if _BOT2_TASK_LOCKS[worker_id].locked():
                 _BOT2_STOP.wait(0.5)
                 continue
 
-            # Do not claim or repeatedly fail pending tasks while every API is OFF.
+            if not startup_scan:
+                _BOT2_TASK_WAKE.wait()
+                if _BOT2_STOP.is_set():
+                    break
+                _BOT2_TASK_WAKE.clear()
+            startup_scan = False
+
+            # No DB/API checks while asleep. A Clip-channel message or API
+            # reactivation wakes workers and triggers the next DB lookup.
             if not clip2_get_enabled_apis():
-                _BOT2_STOP.wait(5)
                 continue
 
             row = clip2_get_next_task()
             if not row:
-                _BOT2_STOP.wait(BOT2_POLL_SECONDS)
+                # If a new Clip message arrived during the DB query, scan again.
+                if _BOT2_TASK_WAKE.is_set():
+                    continue
                 continue
             task_id, user_id, payload = row
             payload = clip2_json(payload)
@@ -4319,6 +4434,7 @@ def bot2_clip_database_poller(worker_id):
                 task_id, user_id, payload, pending_monitor_id,
                 worker_id=worker_id
             )
+            _BOT2_TASK_WAKE.set()
         except Exception as error:
             BOT2_LOGGER.exception("BOT2 DATABASE POLLER ERROR worker=%s", worker_id)
             poller_error_text = (
